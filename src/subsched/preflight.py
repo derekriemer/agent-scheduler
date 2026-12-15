@@ -262,21 +262,26 @@ def probe_command_capabilities(
             error=f"executable is not executable: {resolved}",
         )
 
+    # #579: run (and report) the unresolved absolute path. Version-manager shims such as
+    # Volta's dispatch on argv[0] and refuse to run under their resolved name; the
+    # resolved target above is only used to validate that the executable exists.
+    invocation = executable.absolute()
+
     try:
         if name in {"git", "gh"}:
-            proc = _safe_run([str(resolved), "--version"], run_cmd=run_cmd)
+            proc = _safe_run([str(invocation), "--version"], run_cmd=run_cmd)
             if proc.returncode != 0:
                 return PreflightCheckResult(
                     name=name,
                     found=True,
-                    executable_path=resolved,
+                    executable_path=invocation,
                     error=f"{name} --version exited with code {proc.returncode}",
                 )
             stdout = SECRET_PATTERN.sub(REDACTED, proc.stdout.strip())
             return PreflightCheckResult(
                 name=name,
                 found=True,
-                executable_path=resolved,
+                executable_path=invocation,
                 version=stdout.splitlines()[0] if stdout else None,
                 compatible=True,
                 details=stdout.splitlines()[0] if stdout else "",
@@ -290,17 +295,17 @@ def probe_command_capabilities(
                 return PreflightCheckResult(
                     name=name,
                     found=True,
-                    executable_path=resolved,
+                    executable_path=invocation,
                     error="claude inspection requires an absolute PATH entry",
                 )
             probe_env = {"PATH": safe_path}
-            v_proc = _safe_run([str(resolved), "--version"], run_cmd=run_cmd, env=probe_env)
-            h_proc = _safe_run([str(resolved), "--help"], run_cmd=run_cmd, env=probe_env)
+            v_proc = _safe_run([str(invocation), "--version"], run_cmd=run_cmd, env=probe_env)
+            h_proc = _safe_run([str(invocation), "--help"], run_cmd=run_cmd, env=probe_env)
             if v_proc.returncode != 0 or h_proc.returncode != 0:
                 return PreflightCheckResult(
                     name=name,
                     found=True,
-                    executable_path=resolved,
+                    executable_path=invocation,
                     error="claude inspection failed (version or help exited nonzero)",
                 )
             v_out = SECRET_PATTERN.sub(REDACTED, v_proc.stdout)
@@ -309,7 +314,7 @@ def probe_command_capabilities(
             return PreflightCheckResult(
                 name=name,
                 found=True,
-                executable_path=resolved,
+                executable_path=invocation,
                 version=metadata.version,
                 compatible=True,
                 details=f"version {metadata.version}, headless flags verified",
@@ -318,8 +323,8 @@ def probe_command_capabilities(
             )
 
         if name == "codex":
-            v_proc = _safe_run([str(resolved), "--version"], run_cmd=run_cmd)
-            h_proc = _safe_run([str(resolved), "exec", "--help"], run_cmd=run_cmd)
+            v_proc = _safe_run([str(invocation), "--version"], run_cmd=run_cmd)
+            h_proc = _safe_run([str(invocation), "exec", "--help"], run_cmd=run_cmd)
             if (
                 v_proc.returncode != 0
                 or h_proc.returncode != 0
@@ -328,7 +333,7 @@ def probe_command_capabilities(
                 return PreflightCheckResult(
                     name=name,
                     found=True,
-                    executable_path=resolved,
+                    executable_path=invocation,
                     error="codex inspection failed (version or exec help exited nonzero)",
                 )
             v_out = SECRET_PATTERN.sub(REDACTED, v_proc.stdout)
@@ -337,7 +342,7 @@ def probe_command_capabilities(
             return PreflightCheckResult(
                 name=name,
                 found=True,
-                executable_path=resolved,
+                executable_path=invocation,
                 version=metadata_codex.version,
                 compatible=True,
                 details=f"version {metadata_codex.version}, headless flags verified",
@@ -349,21 +354,21 @@ def probe_command_capabilities(
         return PreflightCheckResult(
             name=name,
             found=True,
-            executable_path=resolved,
+            executable_path=invocation,
             error=f"unsupported pre-flight target: {name}",
         )
     except (ClaudeCliMetadataError, CodexCliMetadataError) as error:
         return PreflightCheckResult(
             name=name,
             found=True,
-            executable_path=resolved,
+            executable_path=invocation,
             error=str(error),
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         return PreflightCheckResult(
             name=name,
             found=True,
-            executable_path=resolved,
+            executable_path=invocation,
             error=f"inspection execution failed: {error}",
         )
 
