@@ -3136,7 +3136,11 @@ logs, checkpoints, handoffs, or test fixtures.
 Enforce default-deny egress with a Docker internal network. Before every dispatch the
 network must contain exactly the configured proxy container. The running proxy image
 and worker image must match configured RepoDigests; the proxy must also have an outbound
-network. An operator-owned, immutable proxy image permits only verified provider
+network. The proxy must be stable: a proxy whose `State.Restarting` is not `false` or whose
+`RestartCount` is not `0` (or is missing) fails closed, because a crash-looping container is
+briefly `Running` between restarts (#580). The reference proxy logs to stdout/stderr and
+disables the ICMP pinger so it runs on the required read-only rootfs with all capabilities
+dropped. An operator-owned, immutable proxy image permits only verified provider
 subscription endpoints. The reference policy in `examples/docker/Dockerfile.proxy` permits
 HTTPS CONNECT to `api.anthropic.com`, `chatgpt.com`, and `auth0.openai.com`; Codex ChatGPT
 subscription traffic uses `chatgpt.com/backend-api/codex`. It deliberately excludes the metered

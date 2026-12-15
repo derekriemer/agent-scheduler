@@ -519,6 +519,18 @@ def verify_native_isolation(
         network_settings.get("Networks") if isinstance(network_settings, dict) else None
     )
     security_options = host_config.get("SecurityOpt") if isinstance(host_config, dict) else None
+    # #580: a crash-looping proxy is briefly Running between restarts, so Running alone is
+    # not evidence of a working proxy. Require Docker's restart evidence and fail closed.
+    restart_count = proxy.get("RestartCount") if isinstance(proxy, dict) else None
+    if isinstance(proxy_state, dict) and (
+        proxy_state.get("Restarting") is not False
+        or type(restart_count) is not int
+        or restart_count != 0
+    ):
+        return (
+            "native isolation proxy has restarted or is restarting; check its logs, "
+            "then recreate the proxy container"
+        )
     if (
         not isinstance(proxy, dict)
         or not isinstance(proxy_state, dict)
