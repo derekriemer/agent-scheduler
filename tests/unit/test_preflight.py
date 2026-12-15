@@ -1328,3 +1328,35 @@ def test_probe_codex_subscription_auth_through_argv0_shim_symlink(tmp_path: Path
     assert result.error is None
     assert result.compatible is True
     assert result.executable_path == link.absolute()
+
+
+@pytest.mark.parametrize("volta_home", ["/home/op/.volta", None])
+def test_probe_subscription_authentication_passes_volta_home_through(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, volta_home: str | None
+) -> None:
+    """#579: the probe points HOME at a scratch copy of the auth dir, so a Volta shim
+    cannot find its toolchain via $HOME/.volta; VOLTA_HOME (a path, not a secret) must
+    reach it when the operator has it set, and nothing is invented when unset."""
+    if volta_home is None:
+        monkeypatch.delenv("VOLTA_HOME", raising=False)
+    else:
+        monkeypatch.setenv("VOLTA_HOME", volta_home)
+    executable = tmp_path / "codex"
+    executable.write_text("", encoding="utf-8")
+    executable.chmod(0o755)
+    auth_dir = tmp_path / "codex-auth"
+    auth_dir.mkdir()
+    captured: dict[str, object] = {}
+
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured["env"] = kwargs["env"]
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="Logged in using ChatGPT")
+
+    result = probe_subscription_authentication(
+        "codex", executable, auth_dir=auth_dir, run_cmd=fake_run
+    )
+
+    assert result.compatible is True
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert env.get("VOLTA_HOME") == volta_home
