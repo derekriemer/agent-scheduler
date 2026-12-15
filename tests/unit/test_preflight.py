@@ -1299,3 +1299,32 @@ def test_probe_rejects_symlink_to_non_executable(tmp_path: Path) -> None:
 
     assert result.found is False
     assert result.compatible is not True
+
+
+def test_probe_codex_subscription_auth_through_argv0_shim_symlink(tmp_path: Path) -> None:
+    """#579: the auth probe must also run the shim through its unresolved name."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    shim = bin_dir / "volta-shim"
+    shim.write_text(
+        "#!/bin/sh\n"
+        'if [ "$(basename "$0")" != "codex" ]; then\n'
+        "  echo \"Volta error: 'volta-shim' should not be called directly.\" >&2; exit 1\n"
+        "fi\n"
+        'if [ "$1 $2" = "login status" ]; then echo "Logged in using ChatGPT" >&2; exit 0; fi\n'
+        "exit 2\n",
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    link = bin_dir / "codex"
+    link.symlink_to(shim)
+    auth_dir = tmp_path / "codex-auth"
+    auth_dir.mkdir()
+
+    result = probe_subscription_authentication(
+        "codex", link, auth_dir=auth_dir, run_cmd=subprocess.run
+    )
+
+    assert result.error is None
+    assert result.compatible is True
+    assert result.executable_path == link.absolute()

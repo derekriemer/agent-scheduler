@@ -177,6 +177,10 @@ def probe_subscription_authentication(
         return PreflightCheckResult(name=f"{name}-auth", found=False, error=failure)
     if auth_dir.is_symlink() or not resolved_auth.is_dir():
         return PreflightCheckResult(name=f"{name}-auth", found=False, error=failure)
+    if not resolved_executable.is_file() or not os.access(resolved_executable, os.X_OK):
+        return PreflightCheckResult(name=f"{name}-auth", found=False, error=failure)
+    # #579: run the unresolved absolute path; version-manager shims dispatch on argv[0].
+    invocation = executable.absolute()
     if name == "claude" and not _claude_settings_are_subscription_only(resolved_auth):
         return PreflightCheckResult(name="claude-auth", found=True, error=failure)
 
@@ -197,7 +201,7 @@ def probe_subscription_authentication(
         env = {"HOME": str(scratch_home), "NO_COLOR": "1"}
         if name == "codex":
             env["CODEX_HOME"] = str(scratch_home)
-            argv = [str(resolved_executable), "login", "status"]
+            argv = [str(invocation), "login", "status"]
         else:
             env["CLAUDE_CONFIG_DIR"] = str(scratch_home)
             oauth_token = scratch_home / "oauth-token"
@@ -215,7 +219,7 @@ def probe_subscription_authentication(
                 if not token:
                     return PreflightCheckResult(name="claude-auth", found=True, error=failure)
                 env["CLAUDE_CODE_OAUTH_TOKEN"] = token
-            argv = [str(resolved_executable), "auth", "status", "--json"]
+            argv = [str(invocation), "auth", "status", "--json"]
 
         try:
             proc = _safe_run(argv, run_cmd=run_cmd, env=env)
@@ -233,7 +237,7 @@ def probe_subscription_authentication(
     return PreflightCheckResult(
         name=f"{name}-auth",
         found=True,
-        executable_path=resolved_executable,
+        executable_path=invocation,
         compatible=True,
         details="subscription authentication verified",
     )
