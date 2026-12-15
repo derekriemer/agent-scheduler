@@ -58,6 +58,7 @@ _POST_DISPATCH_STATES = frozenset(
         TaskState.DISPATCHED,
         TaskState.PLANNING,
         TaskState.PLAN_REVIEW,
+        TaskState.AWAITING_HUMAN_APPROVAL,
         TaskState.IN_PROGRESS,
         TaskState.VERIFYING,
         TaskState.PR_READY,

@@ -1282,6 +1282,96 @@ def resolve(
     typer.echo(f"Resolution note: {res.resolution_note}")
 
 
+@app.command("show-plan")
+def show_plan_command(
+    ctx: typer.Context,
+    issue: Annotated[int, typer.Argument(help="Issue number whose plan to show", min=1)],
+) -> None:
+    """Show an issue's plan, its prototype artifacts, and how to approve or reject it."""
+    from subsched.human_approval import ApprovalError, show_plan
+
+    context: Context = ctx.obj
+    try:
+        view = show_plan(context.store, issue)
+    except ApprovalError as error:
+        typer.echo(f"Plan error: {error}", err=True)
+        raise typer.Exit(1) from error
+    except (SchedulerLockError, StateCorruptionError) as error:
+        typer.echo(f"State error: {error}", err=True)
+        raise typer.Exit(1) from error
+
+    typer.echo(f"Issue #{view.issue_number}: {view.status.value}")
+    typer.echo(f"Approval policy: {view.policy or 'none'}")
+    typer.echo(f"Plan file: {view.plan_file}")
+    typer.echo(f"Artifacts directory: {view.artifacts_dir}")
+    if view.artifacts:
+        typer.echo("Artifacts:")
+        for name in view.artifacts:
+            typer.echo(f"  {name}")
+    else:
+        typer.echo("Artifacts: none")
+    typer.echo("")
+    typer.echo(view.plan_text if view.plan_text is not None else "(no plan file written yet)")
+    if view.status is TaskState.AWAITING_HUMAN_APPROVAL:
+        typer.echo("")
+        typer.echo(
+            f"Approve: subsched approve-plan {issue} [--note ...] [--artifact NAME ...]"
+        )
+        typer.echo(f"Reject:  subsched reject-plan {issue} --note '...'")
+
+
+@app.command("approve-plan")
+def approve_plan_command(
+    ctx: typer.Context,
+    issue: Annotated[int, typer.Argument(help="Issue number awaiting approval", min=1)],
+    note: Annotated[
+        str | None, typer.Option("--note", help="Guidance for the implementer")
+    ] = None,
+    artifact: Annotated[
+        list[str] | None,
+        typer.Option("--artifact", help="Chosen prototype artifact file name (repeatable)"),
+    ] = None,
+) -> None:
+    """Approve an AWAITING_HUMAN_APPROVAL plan so the next run implements it."""
+    from subsched.human_approval import ApprovalError, approve_plan
+
+    context: Context = ctx.obj
+    try:
+        task = approve_plan(context.store, issue, note=note, artifacts=tuple(artifact or ()))
+    except ApprovalError as error:
+        typer.echo(f"Approval error: {error}", err=True)
+        raise typer.Exit(1) from error
+    except (SchedulerLockError, StateCorruptionError) as error:
+        typer.echo(f"State error: {error}", err=True)
+        raise typer.Exit(1) from error
+    typer.echo(f"Approved plan for issue #{issue}; task is {task.status.value}")
+    for name in task.approved_artifacts:
+        typer.echo(f"  artifact: {name}")
+
+
+@app.command("reject-plan")
+def reject_plan_command(
+    ctx: typer.Context,
+    issue: Annotated[int, typer.Argument(help="Issue number awaiting approval", min=1)],
+    note: Annotated[
+        str, typer.Option("--note", help="What the next plan must change")
+    ],
+) -> None:
+    """Reject an AWAITING_HUMAN_APPROVAL plan; the next run re-plans with the note."""
+    from subsched.human_approval import ApprovalError, reject_plan
+
+    context: Context = ctx.obj
+    try:
+        task = reject_plan(context.store, issue, note=note)
+    except ApprovalError as error:
+        typer.echo(f"Approval error: {error}", err=True)
+        raise typer.Exit(1) from error
+    except (SchedulerLockError, StateCorruptionError) as error:
+        typer.echo(f"State error: {error}", err=True)
+        raise typer.Exit(1) from error
+    typer.echo(f"Rejected plan for issue #{issue}; task is {task.status.value} for re-planning")
+
+
 @app.command("restore-state")
 def restore_state(
     ctx: typer.Context,

@@ -561,6 +561,30 @@ IN_PROGRESS  PLANNING (plan_revisions += 1, workflow.limits.max_plan_revisions
 
 `.ai/plans/`はgit管理外（`.gitignore`）であり、PRブランチにコミットされない。
 
+#### ラベル別の人間による計画承認ゲート（#578）
+
+`workflow.human_approval.labels`（ラベル → `plan` | `prototype`）に一致するラベルを持つIssueは、
+`workflow.mode`に関係なく（`standard`でも、`stages.planning: false`でも）必ず`PLANNING`を通る。
+エージェントの`PLAN_REVIEW`が`APPROVE`した後（`plan_review: false`の場合は計画ファイル生成後）、
+`IN_PROGRESS`へ進まず`AWAITING_HUMAN_APPROVAL`で停止する。
+
+```text
+PLAN_REVIEW --APPROVE--> AWAITING_HUMAN_APPROVAL
+                            │ subsched approve-plan  -> READY (plan_approved, human_plan_approved)
+                            │ subsched reject-plan   -> READY (再計画、note を計画プロンプトへ渡す)
+                            │ discovery（除外ラベル、Issue消失） -> NEEDS_HUMAN
+                            └ cancel -> CANCELLED
+```
+
+- ポリシーはdispatch時にラベルから解決し`Task.human_approval_policy`に保存する。複数一致時は`prototype`が`plan`より優先。
+- `prototype`: 計画stageは`.ai/plans/<issue>/artifacts/`に試聴・確認用の通常ファイル（例: earcon候補の音声）を書く。サブディレクトリやsymlinkは不可。artifactが無い、または安全でない場合は`NEEDS_HUMAN`へフェイルクローズ。
+- `human_plan_approved`は`approve-plan`だけが設定する。エージェント承認済み（`plan_approved`）でも人間未承認ならゲートは満たされず、再計画される。
+- `approve-plan`の`--note`と`--artifact`（実在するartifact名のみ許可）は実装プロンプトに渡され、実装stageは承認済み計画`.ai/plans/<issue>.md`を読むよう指示される。
+- `reject-plan`は`max_plan_revisions`を消費しない（上限はエージェントのループ防止用）。
+- noteは`redact_sensitive_text`で秘匿化して保存し、決定は`.ai/audit/plan_approvals.jsonl`に記録する。
+- `show-plan`は記録されたworktreeが`.ai/worktrees/issue-<N>`と一致し、symlinkでない場合のみ計画とartifactを読む。
+- `AWAITING_HUMAN_APPROVAL`はin-flight状態ではなく、クラッシュリカバリやmaintenanceによって自動で進められない。
+
 PLAN_REVIEW stage では、レビュー担当エージェントは厳密な JSON verdict (`{"verdict": "APPROVE" | "REQUEST_CHANGES", "summary": "<string>", "findings": ["<string>", ...]}`) を出力する。Codex adapter には `PLAN_REVIEW_OUTPUT_SCHEMA` (`plan-review-output.schema.json`) が適用され、エージェントアダプタで構造化パースされた `AgentResult.plan_verdict` が Scheduler に渡される。verdict が不正または欠落している場合は `NEEDS_HUMAN` へフェイルクローズする。
 
 `PLANNING`または`PLAN_REVIEW`中にcapacity eventが発生した場合は、通常の実装stageと同様に
@@ -3618,7 +3642,7 @@ CLIとの並行実行時にも競合やデータ破損を完全に防止する�
 ### Tools (13個)
 1. `subsched_get_status`: キュー状態内訳、タスク一覧、プロバイダークールダウン状態の取得。
 2. `subsched_inspect_task`: 指定Issueの詳細情報、パース済みセマンティックハンドオフ、直近コミットの取得。
-3. `subsched_explain`（#384）: 指定Issueが実行可能か、なぜ保留・除外・ブロックされているかを状態変更なしで診断（未登録Issueの未検証状態、eligible/excluded label、未完了依存、schedulerのpause、PLANNING/VERIFYING中の状態、選択providerと鮮度、cooldown reset、run予算、必要なoperator actionを理由コードと根拠付きで提示）。pause・task・capacityは同一snapshotから読み、未登録Issueの実在・label・依存を未検証のまま実行可能としない。CANCELLEDには`subsched uncancel <issue>`、NEEDS_HUMANには`subsched resolve <issue> --note ...`を案内する。
+3. `subsched_explain`（#384）: 指定Issueが実行可能か、なぜ保留・除外・ブロックされているかを状態変更なしで診断（未登録Issueの未検証状態、eligible/excluded label、未完了依存、schedulerのpause、PLANNING/VERIFYING中の状態、選択providerと鮮度、cooldown reset、run予算、必要なoperator actionを理由コードと根拠付きで提示）。pause・task・capacityは同一snapshotから読み、未登録Issueの実在・label・依存を未検証のまま実行可能としない。CANCELLEDには`subsched uncancel <issue>`、NEEDS_HUMANには`subsched resolve <issue> --note ...`、AWAITING_HUMAN_APPROVALには`subsched show-plan`/`approve-plan`/`reject-plan`を案内する。
 4. `subsched_queue_issues`: GitHubからのIssue自動検出およびキュー登録（`dry_run` 対応）。
 5. `subsched_trigger_dispatch`: バックグラウンドプロセスでの `subsched run` 起動。
 6. `subsched_get_dispatch_run`: `run_id`で非同期起動の状態と安全な失敗理由を取得。

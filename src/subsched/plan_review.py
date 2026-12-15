@@ -65,6 +65,13 @@ def plan_path(issue_number: int) -> Path:
     return PLANS_DIR / f"{issue_number}.md"
 
 
+def artifacts_dir(issue_number: int) -> Path:
+    """#578: worktree-relative directory holding an issue's prototype artifacts."""
+    if issue_number <= 0:
+        raise ValueError("issue number must be positive")
+    return PLANS_DIR / str(issue_number) / "artifacts"
+
+
 _CODE_BLOCK_PATTERN = re.compile(r"(`{3,})(?i:json)?[\t ]*\r?\n?([\s\S]*?)\r?\n?\1")
 
 

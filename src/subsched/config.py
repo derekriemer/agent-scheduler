@@ -273,6 +273,18 @@ class WorkflowLimitsConfig:
     max_plan_revisions: int = 2
 
 
+#: #578: per-label human approval policies. 'plan' stops for a human to approve the
+#: written plan; 'prototype' additionally requires plan artifacts to audition.
+HUMAN_APPROVAL_POLICIES = frozenset({"plan", "prototype"})
+
+
+@dataclass(frozen=True, slots=True)
+class HumanApprovalConfig:
+    # (label, policy) pairs; an issue carrying any of these labels is planned and then
+    # stopped in AWAITING_HUMAN_APPROVAL, regardless of workflow.mode.
+    labels: tuple[tuple[str, str], ...] = ()
+
+
 @dataclass(frozen=True, slots=True)
 class WorkflowConfig:
     # #280: 'standard' (single-pass, the historical/only behavior) remains the default
@@ -281,6 +293,7 @@ class WorkflowConfig:
     mode: str = "standard"
     stages: WorkflowStagesConfig = WorkflowStagesConfig()
     limits: WorkflowLimitsConfig = WorkflowLimitsConfig()
+    human_approval: HumanApprovalConfig = HumanApprovalConfig()
 
 
 @dataclass(frozen=True, slots=True)
@@ -383,7 +396,7 @@ SECTION_KEYS: dict[str, frozenset[str]] = {
     "verification": frozenset({
         "commands", "timeout_seconds", "independent_audit", "required_commands",
     }),
-    "workflow": frozenset({"mode", "stages", "limits"}),
+    "workflow": frozenset({"mode", "stages", "limits", "human_approval"}),
     "notifications": frozenset({"enabled", "max_delivery_attempts"}),
 }
 
@@ -834,7 +847,34 @@ def _parse_workflow_config(raw: Mapping[str, Any]) -> WorkflowConfig:
         )
     )
 
-    return WorkflowConfig(mode=mode, stages=stages, limits=limits)
+    return WorkflowConfig(
+        mode=mode,
+        stages=stages,
+        limits=limits,
+        human_approval=_parse_human_approval_config(raw.get("human_approval", {})),
+    )
+
+
+def _parse_human_approval_config(raw: object) -> HumanApprovalConfig:
+    if not isinstance(raw, dict):
+        raise ConfigError("workflow.human_approval must be a mapping")
+    extras = set(raw) - {"labels"}
+    if extras:
+        raise ConfigError(f"unknown workflow.human_approval keys: {join_keys(extras)}")
+    labels_raw = raw.get("labels", {})
+    if not isinstance(labels_raw, dict):
+        raise ConfigError("workflow.human_approval.labels must be a mapping of label to policy")
+    labels: list[tuple[str, str]] = []
+    for label, policy in labels_raw.items():
+        if not isinstance(label, str) or not label.strip():
+            raise ConfigError("workflow.human_approval.labels keys must be non-empty labels")
+        if not isinstance(policy, str) or policy not in HUMAN_APPROVAL_POLICIES:
+            raise ConfigError(
+                f"workflow.human_approval.labels.{label} must be one of: "
+                f"{join_keys(set(HUMAN_APPROVAL_POLICIES))}"
+            )
+        labels.append((label, policy))
+    return HumanApprovalConfig(labels=tuple(labels))
 
 
 _PINNED_IMAGE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:+-]*@sha256:[0-9a-f]{64}")

@@ -18,6 +18,7 @@ class TaskState(StrEnum):
     DISPATCHED = "DISPATCHED"
     PLANNING = "PLANNING"
     PLAN_REVIEW = "PLAN_REVIEW"
+    AWAITING_HUMAN_APPROVAL = "AWAITING_HUMAN_APPROVAL"
     IN_PROGRESS = "IN_PROGRESS"
     VERIFYING = "VERIFYING"
     PR_READY = "PR_READY"
@@ -147,6 +148,9 @@ ALLOWED_TRANSITIONS: dict[TaskState, frozenset[TaskState]] = {
         {
             TaskState.IN_PROGRESS,
             TaskState.PLANNING,
+            # #578: a plan for an issue carrying a human-approval label stops here
+            # instead of going on to IN_PROGRESS.
+            TaskState.AWAITING_HUMAN_APPROVAL,
             TaskState.RETRY,
             TaskState.WAITING_CAPACITY,
             TaskState.NEEDS_HUMAN,
@@ -266,6 +270,11 @@ ALLOWED_TRANSITIONS: dict[TaskState, frozenset[TaskState]] = {
         {TaskState.READY, TaskState.WAITING_DEPENDENCY, TaskState.NEEDS_HUMAN, TaskState.CANCELLED}
     ),
     TaskState.NEEDS_HUMAN: frozenset({TaskState.READY, TaskState.CANCELLED}),
+    # #578: only an operator's approve-plan/reject-plan moves this to READY; discovery
+    # may still escalate it (excluded label, issue missing) to NEEDS_HUMAN.
+    TaskState.AWAITING_HUMAN_APPROVAL: frozenset(
+        {TaskState.READY, TaskState.NEEDS_HUMAN, TaskState.CANCELLED}
+    ),
     TaskState.FAILED: frozenset(),
     TaskState.CANCELLED: frozenset({TaskState.READY}),
     TaskState.COMPLETE: frozenset(),
@@ -395,6 +404,16 @@ class Task:
     # RETRY, capacity failover, etc.) resumes at IN_PROGRESS instead of re-running the
     # planning gate from scratch.
     plan_approved: bool = False
+    # #578: human approval gate. `human_approval_policy` is the gate ('plan' or
+    # 'prototype') resolved from labels at dispatch; `human_plan_approved` is set only
+    # by an operator's approve-plan, so an agent-approved plan never satisfies the
+    # gate; `human_plan_note` is the operator's latest note (rejection feedback for
+    # re-planning, or approval guidance for implementation); `approved_artifacts` are
+    # the artifact file names the operator chose.
+    human_approval_policy: str | None = None
+    human_plan_approved: bool = False
+    human_plan_note: str | None = None
+    approved_artifacts: tuple[str, ...] = ()
     # #281: snapshot of task.status taken by Scheduler.tick() at the moment a
     # READY/PR_REVIEW/REVISING task is picked up for dispatch, before the generic
     # DISPATCHED -> IN_PROGRESS transitions overwrite `status` -- by the time
@@ -517,6 +536,10 @@ class Task:
             "run_started_at": self.run_started_at.isoformat() if self.run_started_at else None,
             "plan_revisions": self.plan_revisions,
             "plan_approved": self.plan_approved,
+            "human_approval_policy": self.human_approval_policy,
+            "human_plan_approved": self.human_plan_approved,
+            "human_plan_note": self.human_plan_note,
+            "approved_artifacts": list(self.approved_artifacts),
             "dispatch_status": self.dispatch_status.value if self.dispatch_status else None,
             "dispatch_stage": self.dispatch_stage,
             "dispatch_model": self.dispatch_model,
@@ -572,6 +595,12 @@ class Task:
                 ),
                 plan_revisions=int(value.get("plan_revisions", 0)),
                 plan_approved=bool(value.get("plan_approved", False)),
+                human_approval_policy=value.get("human_approval_policy"),
+                human_plan_approved=bool(value.get("human_plan_approved", False)),
+                human_plan_note=value.get("human_plan_note"),
+                approved_artifacts=tuple(
+                    str(item) for item in value.get("approved_artifacts", ())
+                ),
                 dispatch_status=(
                     TaskState(value["dispatch_status"]) if value.get("dispatch_status") else None
                 ),

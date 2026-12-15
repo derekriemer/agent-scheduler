@@ -244,3 +244,24 @@ def test_needs_human_explanation_names_resolve_and_note(tmp_path: Path) -> None:
     assert result == explain_task(43, str(tmp_path))
     assert any("subsched resolve 43 --note" in action for action in result["operator_actions"])
     assert not any("reset" in action for action in result["operator_actions"])
+
+
+def test_explain_awaiting_human_approval_names_operator_commands(tmp_path: Path) -> None:
+    """#578: a plan waiting on a human is not dispatchable and says how to proceed."""
+    (tmp_path / ".git").mkdir()
+    store = JsonStateStore(tmp_path)
+    task = replace(
+        Task.from_issue(Issue(number=42, title="Announce", labels=("a11y-interface",))),
+        status=TaskState.AWAITING_HUMAN_APPROVAL,
+        human_approval_policy="plan",
+    )
+    store.save_state((task,), capacities=(_capacity(observed_at=datetime.now(UTC)),))
+
+    result = explain_task(42, str(tmp_path))
+
+    assert result["dispatchable"] is False
+    assert "AWAITING_HUMAN_APPROVAL" in result["reason_codes"]
+    actions = " ".join(result["operator_actions"])
+    assert "subsched show-plan 42" in actions
+    assert "subsched approve-plan 42" in actions
+    assert "subsched reject-plan 42" in actions

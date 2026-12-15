@@ -627,6 +627,8 @@ stateDiagram-v2
     READY --> PLANNING: Task dispatched
     PLANNING --> PLAN_REVIEW: Plan generated (.ai/plans/<issue>.md)
     PLAN_REVIEW --> IN_PROGRESS: Verdict: APPROVE
+    PLAN_REVIEW --> AWAITING_HUMAN_APPROVAL: Verdict: APPROVE (human-approval label)
+    AWAITING_HUMAN_APPROVAL --> READY: approve-plan / reject-plan
     PLAN_REVIEW --> PLANNING: Verdict: REQUEST_CHANGES (revisions < max)
     PLAN_REVIEW --> NEEDS_HUMAN: Verdict: REQUEST_CHANGES (revisions >= max)
     IN_PROGRESS --> VERIFYING: Implementation complete
@@ -653,6 +655,7 @@ merge証拠がない場合は、次回読み込み時にレビュー待ちへ戻
 |---|---|---|---|---|
 | **`PLANNING`** | Read-Write (No commits) | Inspects repository, understands issue requirements, and writes an implementation plan to `.ai/plans/<issue>.md`. | Advances to `PLAN_REVIEW`. | — |
 | **`PLAN_REVIEW`** | Read-Only Sandbox | An independent reviewer agent evaluates the implementation plan and outputs a strict JSON verdict (`APPROVE` or `REQUEST_CHANGES`). | `APPROVE` advances to `IN_PROGRESS`. | `REQUEST_CHANGES` returns to `PLANNING` (up to `max_plan_revisions`, then fails closed to `NEEDS_HUMAN`). |
+| **`AWAITING_HUMAN_APPROVAL`** | — (no agent runs) | Only for issues carrying a `workflow.human_approval.labels` label. The operator reviews the plan (and, for `prototype`, auditions `.ai/plans/<issue>/artifacts/`) with `subsched show-plan`. | `subsched approve-plan` → `READY`; the next dispatch implements the approved plan without re-planning. | `subsched reject-plan --note` → `READY`; the next dispatch re-plans with the note. |
 | **`IN_PROGRESS`** | Read-Write | Agent implements the planned solution following TDD (write failing tests first, then implementation). | Advances to `VERIFYING`. | Process error or timeout retries under failover rules. |
 | **`VERIFYING`** | Scheduler Quality Gate | The Scheduler executes `verification.commands` in a networkless worker-image container when `isolation.backend: container`; direct host execution is limited to explicitly disabled isolation. | Passes advance to `PR_REVIEW` (if enabled) or PR creation. | Test/lint failures return to `IN_PROGRESS` with error diagnostics. |
 | **`PR_REVIEW`** | Read-Only (Writable `.ai/reviews/`) | Reviewer agent inspects differential diff (`git diff origin/<base_branch>...HEAD`), runs tests, and persists report `.ai/reviews/<issue>-r<round>.md`. | `APPROVE` advances to PR creation and `READY_FOR_REVIEW`. | `REQUEST_CHANGES` advances to `REVISING` (up to `max_review_cycles`, then `NEEDS_HUMAN`). |
@@ -840,6 +843,19 @@ workflow:
     plan_review: true
   limits:
     max_plan_revisions: 2
+  # #578: per-label human approval gate. An issue carrying one of these labels is
+  # planned (in any mode) and then stops in AWAITING_HUMAN_APPROVAL until an operator
+  # runs `subsched approve-plan` or `subsched reject-plan --note ...`. Policies:
+  #   plan      -- a human reads and approves .ai/plans/<issue>.md
+  #   prototype -- the plan must also leave candidate files to audition in
+  #                .ai/plans/<issue>/artifacts/ (e.g. rendered earcons); none -> NEEDS_HUMAN
+  # Unlabelled issues run the normal loop. Empty by default.
+  human_approval:
+    labels: {}
+    # labels:
+    #   a11y-interface: plan
+    #   ux-copy: plan
+    #   earcon: prototype
 
 # Optional (defaults shown below apply when `notifications:` is omitted entirely).
 notifications:
@@ -955,6 +971,9 @@ See this repository's own [`AGENTS.md`](AGENTS.md) and [`CLAUDE.md`](CLAUDE.md) 
 | `subsched cancel <id>` | Cancel a task and preserve its worktree files |
 | `subsched uncancel <id>` | Restore a `CANCELLED` task to `READY` and preserve its worktree files |
 | `subsched resolve <id> --note <text>` | Resolve a `NEEDS_HUMAN` task to `READY` with sanitized audit logging (`--dry-run`) |
+| `subsched show-plan <id>` | Show an issue's plan, its prototype artifact directory and files, and the approve/reject commands |
+| `subsched approve-plan <id>` | Approve an `AWAITING_HUMAN_APPROVAL` plan → `READY` (`--note` guidance for the implementer, repeatable `--artifact <name>` to pick prototype files); audited in `.ai/audit/plan_approvals.jsonl` |
+| `subsched reject-plan <id> --note <text>` | Reject an `AWAITING_HUMAN_APPROVAL` plan → `READY`; the next dispatch re-plans with the note (does not consume `max_plan_revisions`) |
 | `subsched restore-state <file>` | Safely restore scheduler state from a validated backup or quarantine snapshot (`--dry-run`) |
 | `subsched explain <id>` | Explain why an issue is or is not dispatchable, including unverified issues, a paused scheduler or active planning/verification, without modifying state or making paid probes (`--json`) |
 | `subsched mcp` | Run subsched as an MCP server over stdio (`agent-scheduler[mcp]`) |

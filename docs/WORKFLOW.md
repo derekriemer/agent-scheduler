@@ -172,6 +172,15 @@ Adopt / Reject / Defer判断を完了する。
 Fake workerを使うテストでqueue、state、capacity、restartを検証する。repository lock、
 real Git worktree、Agent contract、task-start handoff、安全なevent loopを維持する。
 
+### Human plan approval gate (#578)
+
+`workflow.human_approval.labels`に一致するIssue（例: a11yのインターフェース、earconなどの音、
+学習データで自明でないAPI）は計画後に`AWAITING_HUMAN_APPROVAL`で停止する。
+`subsched show-plan <issue>`で計画と`.ai/plans/<issue>/artifacts/`を確認し、
+`subsched approve-plan <issue> [--note ...] [--artifact <name> ...]`または
+`subsched reject-plan <issue> --note ...`で決定する。Schedulerやエージェントはこの状態を
+自動で進めない。テストの明確なライブラリコードなど、ラベルの無いIssueは通常のループで進む。
+
 ### Native execution
 
 native実行に関する変更は、少なくとも次を満たす。

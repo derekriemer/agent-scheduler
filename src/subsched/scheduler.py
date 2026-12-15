@@ -23,6 +23,7 @@ from subsched.contract import bootstrap_task_files
 from subsched.events import Clock, Event, EventSource, EventType, SystemClock
 from subsched.github.checks import CICheckState, PRChecksStatus
 from subsched.github.pull_requests import MergedPrCheckKind, MergedPrCheckResult
+from subsched.human_approval import gate_policy
 from subsched.models import (
     AgentResult,
     AgentResultKind,
@@ -484,12 +485,22 @@ class Scheduler:
         """#280: only READY tasks in a `workflow.mode: multi-stage` repo, that have not
         already had a plan approved (e.g. by a prior attempt before a retry/failover),
         go through the PLANNING -> PLAN_REVIEW gate before IN_PROGRESS.
+
+        #578: a task gated on human approval (`human_approval_policy` set) always goes
+        through planning, in any mode, until a human has approved its plan -- an
+        agent-approved plan alone never satisfies the gate.
         """
+        if task.human_approval_policy is not None and not task.human_plan_approved:
+            return True
         return (
             self.workflow.mode == "multi-stage"
             and self.workflow.stages.planning
             and not task.plan_approved
         )
+
+    def _human_approval_policy(self, task: Task) -> str | None:
+        """#578: the human-approval gate the task's current labels trigger, if any."""
+        return gate_policy(task.labels, self.workflow.human_approval.labels)
 
     def _run_stage_worker(self, task: Task, agent: str, lease_nonce: str) -> AgentResult:
         """Run `self.worker` for a single PLANNING/PLAN_REVIEW stage.
@@ -1081,6 +1092,7 @@ class Scheduler:
                 # (retry, failover, restart) so execution.max_task_runtime is a durable
                 # budget for the whole Task, not reset per attempt.
                 run_started_at=task.run_started_at or current,
+                human_approval_policy=self._human_approval_policy(task),
             )
             if self._multi_stage_planning_enabled(dispatched):
                 outcome, staged = self._run_planning_and_review(

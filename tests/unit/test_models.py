@@ -365,3 +365,31 @@ def test_agent_result_supports_plan_verdict_only_on_pass() -> None:
             reason_code="instruction_conflict",
             plan_verdict=verdict,
         )
+
+
+def test_human_approval_fields_round_trip_and_default_for_legacy_state() -> None:
+    """#578: approval state is durable, and pre-#578 state files load with defaults."""
+    task = replace(
+        Task.from_issue(Issue(number=418, title="earcons", labels=("earcon",))),
+        status=TaskState.AWAITING_HUMAN_APPROVAL,
+        human_approval_policy="prototype",
+        human_plan_approved=True,
+        human_plan_note="use sent-b",
+        approved_artifacts=("sent-b.wav",),
+    )
+    restored = Task.from_dict(task.to_dict())
+    assert restored == task
+
+    legacy = task.to_dict()
+    for key in (
+        "human_approval_policy",
+        "human_plan_approved",
+        "human_plan_note",
+        "approved_artifacts",
+    ):
+        del legacy[key]
+    loaded = Task.from_dict(legacy)
+    assert loaded.human_approval_policy is None
+    assert loaded.human_plan_approved is False
+    assert loaded.human_plan_note is None
+    assert loaded.approved_artifacts == ()

@@ -11,8 +11,15 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from subsched.human_approval import ApprovalError, list_artifacts
 from subsched.models import AgentResultKind, Task, TaskState
-from subsched.plan_review import PlanVerdict, PlanVerdictError, parse_verdict, plan_path
+from subsched.plan_review import (
+    PlanVerdict,
+    PlanVerdictError,
+    artifacts_dir,
+    parse_verdict,
+    plan_path,
+)
 
 if TYPE_CHECKING:
     from subsched.scheduler import Scheduler
@@ -48,6 +55,11 @@ def evaluate_plan_review_verdict(
             reason=f"exceeded workflow.limits.max_plan_revisions ({max_revisions})",
         )
     return PlanReviewDecision(action="revise", new_revisions=new_revisions)
+
+
+def _needs_human_approval(task: Task) -> bool:
+    """#578: an agent-approved plan still needs a human when the task is gated."""
+    return task.human_approval_policy is not None and not task.human_plan_approved
 
 
 class PlanningStageHandler:
@@ -131,6 +143,8 @@ class PlanningStageHandler:
                 # #280: plan_review is opt-out -- an existing plan file is enough to
                 # auto-approve and proceed straight to implementation.
                 approved = planning.transition(TaskState.PLAN_REVIEW, current_agent=agent, now=now)
+                if _needs_human_approval(approved):
+                    return self._await_human_approval(approved, agent, now)
                 approved = approved.transition(TaskState.IN_PROGRESS, current_agent=agent, now=now)
                 approved = replace(approved, plan_approved=True)
                 sched.queue = sched.queue.replace(approved)
@@ -182,6 +196,8 @@ class PlanningStageHandler:
             )
 
             if decision.action == "approve":
+                if _needs_human_approval(review):
+                    return self._await_human_approval(review, agent, now)
                 approved = review.transition(TaskState.IN_PROGRESS, current_agent=agent, now=now)
                 approved = replace(approved, plan_approved=True)
                 sched.queue = sched.queue.replace(approved)
@@ -228,3 +244,50 @@ class PlanningStageHandler:
                 },
             )
             current_task = back_to_planning
+
+    def _await_human_approval(
+        self, review: Task, agent: str, now: datetime
+    ) -> tuple[Literal["approved", "terminal"], Task | None]:
+        """#578: stop an approved plan in AWAITING_HUMAN_APPROVAL for an operator.
+
+        The 'prototype' policy fails closed to NEEDS_HUMAN unless the planning stage
+        left at least one safe artifact (regular file, no symlinks) to audition.
+        """
+        sched = self._scheduler
+        if review.human_approval_policy == "prototype":
+            directory = artifacts_dir(review.issue_number).as_posix()
+            try:
+                artifacts = (
+                    list_artifacts(Path(review.worktree), review.issue_number)
+                    if review.worktree is not None
+                    else ()
+                )
+            except ApprovalError as error:
+                sched._escalate_stage(review, agent, now, f"unsafe prototype artifact: {error}")
+                return "terminal", None
+            if not artifacts:
+                sched._escalate_stage(
+                    review,
+                    agent,
+                    now,
+                    f"prototype approval requires at least one artifact in {directory}/",
+                )
+                return "terminal", None
+        waiting = review.transition(
+            TaskState.AWAITING_HUMAN_APPROVAL, current_agent=None, now=now
+        )
+        sched.queue = sched.queue.replace(waiting)
+        sched._persist()
+        sched._log(
+            "task_transition",
+            issue_number=waiting.issue_number,
+            agent=agent,
+            task_id=waiting.task_id,
+            message="plan awaiting human approval",
+            data={
+                "from_state": review.status.value,
+                "to_state": waiting.status.value,
+                "policy": waiting.human_approval_policy,
+            },
+        )
+        return "terminal", None

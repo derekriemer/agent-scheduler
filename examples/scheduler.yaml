@@ -163,6 +163,19 @@ workflow:
     plan_review: true
   limits:
     max_plan_revisions: 2
+  # #578: per-label human approval gate. An issue carrying one of these labels is
+  # planned (in any mode) and then stops in AWAITING_HUMAN_APPROVAL until an operator
+  # runs `subsched approve-plan` or `subsched reject-plan --note ...`. Policies:
+  #   plan      -- a human reads and approves .ai/plans/<issue>.md
+  #   prototype -- the plan must also leave candidate files to audition in
+  #                .ai/plans/<issue>/artifacts/ (e.g. rendered earcons); none -> NEEDS_HUMAN
+  # Unlabelled issues run the normal loop. Empty by default.
+  human_approval:
+    labels: {}
+    # labels:
+    #   a11y-interface: plan
+    #   ux-copy: plan
+    #   earcon: prototype
 
 # Optional (#386, defaults shown below apply when `notifications:` is omitted
 # entirely). A local Markdown/JSON run summary (.ai/runtime/run_summaries/run-<run_id>.*)

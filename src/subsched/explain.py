@@ -94,6 +94,15 @@ def explain_issue(
                 f"Diagnose and fix the failure, then use subsched resolve {issue.number} "
                 "--note 'describe the fix'."
             )
+        elif task.status is TaskState.AWAITING_HUMAN_APPROVAL:
+            reason_codes.append("AWAITING_HUMAN_APPROVAL")
+            policy = task.human_approval_policy or "plan"
+            reasons.append(f"Plan is waiting for human approval (policy: {policy}).")
+            actions.append(
+                f"Review with subsched show-plan {issue.number}, then run "
+                f"subsched approve-plan {issue.number} or "
+                f"subsched reject-plan {issue.number} --note 'what to change'."
+            )
         elif task.status is TaskState.COMPLETE:
             reason_codes.append("COMPLETE")
             reasons.append("Task is already complete.")
