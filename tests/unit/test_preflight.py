@@ -1218,3 +1218,84 @@ def test_validate_native_preflight_passes_when_isolation_toolchain_present(
     assert check.found is True
     assert check.compatible is True
     assert "cargo" in check.details
+
+
+# --- #579: version-manager shims (Volta, asdf, mise) -------------------------------------
+
+
+def _argv0_shim(tmp_path: Path, name: str, version_file: Path, help_file: Path) -> Path:
+    """A Volta-style shim: one real script, reached through a symlink, that picks the
+    tool from the name it was invoked as and refuses to run under its own name."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    shim = bin_dir / "volta-shim"
+    shim.write_text(
+        "#!/bin/sh\n"
+        f'if [ "$(basename "$0")" != "{name}" ]; then\n'
+        "  echo \"Volta error: 'volta-shim' should not be called directly.\" >&2; exit 1\n"
+        "fi\n"
+        f'case " $* " in *" --version "*) cat "{version_file}"; exit 0;; esac\n'
+        f'cat "{help_file}"\n',
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    link = bin_dir / name
+    link.symlink_to(shim)
+    return link
+
+
+def test_probe_codex_through_argv0_shim_symlink(tmp_path: Path) -> None:
+    link = _argv0_shim(
+        tmp_path,
+        "codex",
+        FIXTURES / "codex" / "cli-version.txt",
+        FIXTURES / "codex" / "cli-exec-help.txt",
+    )
+
+    result = probe_command_capabilities("codex", link, run_cmd=subprocess.run)
+
+    assert result.error is None
+    assert result.compatible is True
+    # The path later invoked must keep the name the shim dispatches on.
+    assert result.executable_path == link
+
+
+def test_probe_claude_through_argv0_shim_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    link = _argv0_shim(
+        tmp_path,
+        "claude",
+        FIXTURES / "claude" / "cli-version.txt",
+        FIXTURES / "claude" / "cli-help.txt",
+    )
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+
+    result = probe_command_capabilities("claude", link, run_cmd=subprocess.run)
+
+    assert result.error is None
+    assert result.compatible is True
+    assert result.executable_path == link
+
+
+def test_probe_rejects_dangling_symlink(tmp_path: Path) -> None:
+    link = tmp_path / "codex"
+    link.symlink_to(tmp_path / "missing")
+
+    result = probe_command_capabilities("codex", link, run_cmd=subprocess.run)
+
+    assert result.found is False
+    assert result.compatible is not True
+
+
+def test_probe_rejects_symlink_to_non_executable(tmp_path: Path) -> None:
+    target = tmp_path / "volta-shim"
+    target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    target.chmod(0o644)
+    link = tmp_path / "codex"
+    link.symlink_to(target)
+
+    result = probe_command_capabilities("codex", link, run_cmd=subprocess.run)
+
+    assert result.found is False
+    assert result.compatible is not True
