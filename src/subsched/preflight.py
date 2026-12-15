@@ -159,6 +159,17 @@ def _claude_subscription_status(stdout: str) -> bool:
     )
 
 
+def _codex_chatgpt_login_status(stderr: str) -> bool:
+    """True only for `Logged in using ChatGPT` as the final line, preceded solely by
+    `WARNING:` lines (#581: Codex 0.174 warns before the status line)."""
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    return (
+        bool(lines)
+        and lines[-1] == "Logged in using ChatGPT"
+        and all(line.startswith("WARNING:") for line in lines[:-1])
+    )
+
+
 def probe_subscription_authentication(
     name: str,
     executable: Path,
@@ -224,7 +235,7 @@ def probe_subscription_authentication(
     finally:
         shutil.rmtree(scratch_dir, ignore_errors=True)
     authenticated = proc.returncode == 0 and (
-        proc.stderr.strip() == "Logged in using ChatGPT"
+        _codex_chatgpt_login_status(proc.stderr)
         if name == "codex"
         else _claude_subscription_status(proc.stdout)
     )
