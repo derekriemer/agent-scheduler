@@ -178,3 +178,30 @@ def test_readme_documents_cli_version_update_procedure() -> None:
     assert "@anthropic-ai/claude-code@" in readme
     assert "@openai/codex@" in readme
     assert "setup_22.x" in readme
+
+
+def test_bootstrap_script_starts_proxy_with_doctor_required_hardening() -> None:
+    """#580: the proxy the script creates must pass `subsched doctor`'s proxy check:
+    bridge as the primary network, read-only rootfs, no capabilities, no privilege
+    escalation and a private IPC namespace, with the internal network connected after."""
+    script = _script_text()
+    run_block = script.split('docker run -d', 1)[1].split('>/dev/null', 1)[0]
+    for flag in (
+        "--network bridge",
+        "--read-only",
+        "--cap-drop ALL",
+        "--security-opt no-new-privileges=true",
+        "--ipc private",
+    ):
+        assert flag in run_block, flag
+    assert '--network "$network_name"' not in run_block
+    assert 'docker network connect "$network_name" "$proxy_name"' in script
+    assert "docker network connect bridge" not in script
+
+
+def test_reference_proxy_runs_on_read_only_rootfs() -> None:
+    """#580: Squid must not need a writable /var/log/squid or raw ICMP sockets."""
+    policy = (_DOCKER_EXAMPLES / "squid.conf").read_text(encoding="utf-8")
+    assert "access_log stdio:/dev/stdout" in policy
+    assert "cache_log stdio:/dev/stderr" in policy
+    assert "pinger_enable off" in policy

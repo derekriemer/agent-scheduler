@@ -215,7 +215,13 @@ def _secure_auth_dir(path: Path) -> Path:
     return path
 
 
-def _successful_attestation_output(argv: list[str], *, proxy_mounts: str = "[]") -> str:
+def _successful_attestation_output(
+    argv: list[str],
+    *,
+    proxy_mounts: str = "[]",
+    proxy_state: str = '{"Running":true,"Restarting":false}',
+    proxy_restart_count: str = "0",
+) -> str:
     if argv[1] == "info":
         return '"linux"'
     if argv[1:3] == ["image", "inspect"]:
@@ -235,7 +241,8 @@ def _successful_attestation_output(argv: list[str], *, proxy_mounts: str = "[]")
         return '{"Internal":true,"Containers":{"id":{"Name":"subsched-provider-proxy"}}}'
     if argv[1:3] == ["container", "inspect"]:
         return (
-            '{"State":{"Running":true},"Image":"sha256:proxy-id",'
+            f'{{"State":{proxy_state},"RestartCount":{proxy_restart_count},'
+            '"Image":"sha256:proxy-id",'
             '"Config":{"Entrypoint":["squid"],"Cmd":null,'
             '"Env":["PATH=/usr/bin"],"User":"proxy"},'
             '"HostConfig":{"Privileged":false,"ReadonlyRootfs":true,'
@@ -332,6 +339,41 @@ def test_container_attestation_rejects_proxy_runtime_mount_override(
 
     assert failure is not None
     assert "proxy" in failure
+
+
+@pytest.mark.parametrize(
+    ("state", "restart_count"),
+    [
+        # #580: a crash-looping proxy is Running for an instant between restarts.
+        ('{"Running":true,"Restarting":false}', "24"),
+        ('{"Running":true,"Restarting":true}', "0"),
+        # Fail closed when Docker omits the restart evidence.
+        ('{"Running":true}', "0"),
+        ('{"Running":true,"Restarting":false}', "null"),
+    ],
+)
+def test_container_attestation_rejects_restarting_proxy(
+    tmp_path: Path, state: str, restart_count: str
+) -> None:
+    from subsched.agents.isolation import verify_native_isolation
+
+    auth = _secure_auth_dir(tmp_path / "auth")
+
+    def run(argv: list[str], **_: object) -> CompletedProcess[str]:
+        output = _successful_attestation_output(
+            argv, proxy_state=state, proxy_restart_count=restart_count
+        )
+        return CompletedProcess(argv, 0, output, "")
+
+    failure = verify_native_isolation(
+        _runtime_config(auth),
+        enabled_agents=("codex",),
+        resolver=lambda _: Path("/usr/bin/docker"),
+        run_cmd=run,
+    )
+
+    assert failure is not None
+    assert "restart" in failure
 
 
 def test_container_attestation_rejects_non_internal_network(tmp_path: Path) -> None:

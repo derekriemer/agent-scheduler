@@ -525,15 +525,26 @@ attached to both the internal network and an outbound network (e.g., standard br
 # Build the reference, then push it to your registry and obtain its RepoDigest.
 docker build -t registry.example/subsched-proxy:v1 -f examples/docker/Dockerfile.proxy .
 
-# Run the digest-pinned allowlist proxy container.
+# Run the digest-pinned allowlist proxy container on the outbound bridge, with the
+# hardening `subsched doctor` verifies (read-only rootfs, no capabilities, no privilege
+# escalation, private IPC). The reference image logs to stdout, so it needs no writable path.
 docker run -d \
   --name subsched-provider-proxy \
-  --network subsched-provider-internal \
+  --network bridge \
+  --restart unless-stopped \
+  --read-only \
+  --cap-drop ALL \
+  --security-opt no-new-privileges=true \
+  --ipc private \
   registry.example/subsched-proxy@sha256:<proxy-digest>
 
-# Connect proxy to outbound bridge for external internet access
-docker network connect bridge subsched-provider-proxy
+# Attach the proxy to the internal worker network
+docker network connect subsched-provider-internal subsched-provider-proxy
 ```
+
+`subsched doctor` rejects a proxy that has restarted or is restarting (a crash-looping
+proxy is only briefly running). Check `docker logs subsched-provider-proxy`, fix the cause,
+then remove and recreate the container.
 
 Before native dispatch, run the proxy connectivity check in
 [`examples/docker/README.md`](examples/docker/README.md#proxy-policy-and-connectivity-check) from

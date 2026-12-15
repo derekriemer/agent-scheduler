@@ -189,13 +189,21 @@ echo "=== Creating internal network: $network_name ==="
 docker network create --internal "$network_name" >/dev/null
 
 echo "=== Starting proxy container: $proxy_name ==="
+# The hardening below is exactly what `subsched doctor` verifies for the proxy
+# (#580): bridge as the primary (egress) network, read-only rootfs, no capabilities,
+# no privilege escalation and a private IPC namespace.
 docker run -d \
   --name "$proxy_name" \
-  --network "$network_name" \
+  --network bridge \
+  --restart unless-stopped \
+  --read-only \
+  --cap-drop ALL \
+  --security-opt no-new-privileges=true \
+  --ipc private \
   "$proxy_image" >/dev/null
 
-echo "=== Connecting proxy to an outbound network for provider egress ==="
-docker network connect bridge "$proxy_name"
+echo "=== Connecting proxy to the internal worker network ==="
+docker network connect "$network_name" "$proxy_name"
 
 echo "=== Preparing dedicated provider auth directories ==="
 mkdir -p "$claude_auth_dir" "$codex_auth_dir"
