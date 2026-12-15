@@ -199,6 +199,12 @@ def probe_subscription_authentication(
             return PreflightCheckResult(name=f"{name}-auth", found=True, error=failure)
 
         env = {"HOME": str(scratch_home), "NO_COLOR": "1"}
+        # #579: HOME points at the scratch copy, so a Volta shim would look for its
+        # toolchain under scratch/.volta. Pass the operator's VOLTA_HOME (a path, not a
+        # credential) through when set.
+        volta_home = os.environ.get("VOLTA_HOME")
+        if volta_home and os.path.isabs(volta_home):
+            env["VOLTA_HOME"] = volta_home
         if name == "codex":
             env["CODEX_HOME"] = str(scratch_home)
             argv = [str(invocation), "login", "status"]
