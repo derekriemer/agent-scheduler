@@ -1360,3 +1360,44 @@ def test_probe_subscription_authentication_passes_volta_home_through(
     env = captured["env"]
     assert isinstance(env, dict)
     assert env.get("VOLTA_HOME") == volta_home
+
+
+_CODEX_ALIAS_WARNING = (
+    "WARNING: proceeding, even though we could not create PATH aliases: Refusing to "
+    'create helper binaries under temporary dir "/tmp" (codex_home: ...)'
+)
+
+
+@pytest.mark.parametrize(
+    ("stderr", "expected"),
+    (
+        # #581: Codex 0.174 prints a warning line before the login status.
+        (f"{_CODEX_ALIAS_WARNING}\nLogged in using ChatGPT\n", True),
+        (f"{_CODEX_ALIAS_WARNING}\n\nLogged in using ChatGPT", True),
+        ("Logged in using ChatGPT", True),
+        (f"{_CODEX_ALIAS_WARNING}\nLogged in using an API key\n", False),
+        (f"{_CODEX_ALIAS_WARNING}\n", False),
+        ("Logged in using ChatGPT\nWARNING: something after\n", False),
+        ("note: hello\nLogged in using ChatGPT\n", False),
+        (f"{_CODEX_ALIAS_WARNING}\nLogged in using ChatGPT (API key fallback)\n", False),
+        ("", False),
+    ),
+)
+def test_probe_codex_subscription_auth_tolerates_only_leading_warning_lines(
+    tmp_path: Path, stderr: str, expected: bool
+) -> None:
+    executable = tmp_path / "codex"
+    executable.write_text("", encoding="utf-8")
+    executable.chmod(0o755)
+    auth_dir = tmp_path / "codex-auth"
+    auth_dir.mkdir()
+
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr=stderr)
+
+    result = probe_subscription_authentication(
+        "codex", executable, auth_dir=auth_dir, run_cmd=fake_run
+    )
+
+    assert result.compatible is expected
+    assert (result.error is None) is expected
