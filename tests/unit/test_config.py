@@ -974,3 +974,28 @@ def test_notifications_config_rejects_unknown_keys(tmp_path: Path) -> None:
 
     with pytest.raises(ConfigError, match=r"unknown notifications keys"):
         load_config(path)
+
+
+def test_branch_update_defaults_to_rebase(tmp_path: Path) -> None:
+    path = tmp_path / "scheduler.yaml"
+    path.write_text("github:\n  repo: o/r\n", encoding="utf-8")
+    assert load_config(path).execution.branch_update == "rebase"
+
+
+@pytest.mark.parametrize("value", ["rebase", "merge"])
+def test_branch_update_accepts_rebase_and_merge(tmp_path: Path, value: str) -> None:
+    path = tmp_path / "scheduler.yaml"
+    path.write_text(
+        f"github:\n  repo: o/r\nexecution:\n  branch_update: {value}\n", encoding="utf-8"
+    )
+    assert load_config(path).execution.branch_update == value
+
+
+@pytest.mark.parametrize("value", ["squash", "Rebase", "true", "1", "''", "[merge]"])
+def test_branch_update_rejects_unknown_values(tmp_path: Path, value: str) -> None:
+    path = tmp_path / "scheduler.yaml"
+    path.write_text(
+        f"github:\n  repo: o/r\nexecution:\n  branch_update: {value}\n", encoding="utf-8"
+    )
+    with pytest.raises(ConfigError, match="branch_update"):
+        load_config(path)

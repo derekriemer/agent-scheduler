@@ -733,6 +733,7 @@ def test_reconcile_tasks_no_candidates_returns_zero_counts(tmp_path: Path) -> No
     assert result == {
         "reconciled_complete": 0,
         "reconciled_needs_human": 0,
+        "reconciled_send_back": 0,
         "unchanged": 0,
         "dry_run": False,
         "items": [],
@@ -882,6 +883,7 @@ def test_build_server_registers_all_tools_resources_and_prompts(tmp_path: Path) 
         "subsched_resolve_needs_human",
         "subsched_cancel_task",
         "subsched_reset_task",
+        "subsched_send_back",
         "subsched_control",
         "subsched_get_metrics",
         "subsched_reconcile",
@@ -1112,3 +1114,32 @@ def test_queue_exclusion_reconciles_existing_task(
     assert preview["excluded"] == persisted["excluded"]
     assert persisted["queued"] == preview["would_queue"] == 0
     assert store.load_tasks()[0].status is TaskState.NEEDS_HUMAN
+
+
+def test_reconcile_tasks_sends_conflicting_pr_back_when_config_uses_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#582: MCP reconcile reports and applies conflict send-backs like the CLI."""
+    store = JsonStateStore(tmp_path)
+    store.init_directories()
+    worktree = store.worktrees_dir / "issue-3"
+    worktree.mkdir(parents=True)
+    store.save_tasks(
+        (replace(_task(3, TaskState.READY_FOR_REVIEW, pr=30), worktree=str(worktree)),)
+    )
+    (tmp_path / "subsched.yaml").write_text(
+        "github:\n  repo: owner/project\nexecution:\n  branch_update: merge\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        fake_gh_pr_list('{"number": 30, "state": "OPEN", "mergeable": "CONFLICTING"}'),
+    )
+
+    result = reconcile_tasks(str(tmp_path), repo="owner/project")
+
+    assert result["reconciled_send_back"] == 1
+    assert result["items"][0]["action"] == "SEND_BACK"
+    assert store.load_tasks()[0].status is TaskState.REVISING
+    assert (worktree / ".ai" / "reviews" / "3-h1.md").is_file()

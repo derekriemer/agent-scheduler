@@ -393,3 +393,60 @@ def test_human_approval_fields_round_trip_and_default_for_legacy_state() -> None
     assert loaded.human_plan_approved is False
     assert loaded.human_plan_note is None
     assert loaded.approved_artifacts == ()
+
+
+def test_ready_for_review_can_be_sent_back_to_revising() -> None:
+    """#582: a human send-back (or reconcile conflict) re-queues an open PR's task."""
+    task = Task(
+        task_id="github-1", issue_number=1, title="t", labels=(),
+        status=TaskState.READY_FOR_REVIEW, pr=7,
+    )
+    assert task.transition(TaskState.REVISING).status is TaskState.REVISING
+
+
+def test_send_back_fields_default_and_round_trip() -> None:
+    task = Task.from_issue(Issue(number=1, title="one"))
+    assert task.pushed_sha is None
+    assert task.send_back_rounds == 0
+    assert task.revision_source is None
+    legacy = task.to_dict()
+    for key in ("pushed_sha", "send_back_rounds", "revision_source"):
+        legacy.pop(key)
+    assert Task.from_dict(legacy) == task
+
+    updated = replace(
+        task, pushed_sha="a" * 40, send_back_rounds=2, revision_source="human"
+    )
+    restored = Task.from_dict(updated.to_dict())
+    assert restored.pushed_sha == "a" * 40
+    assert restored.send_back_rounds == 2
+    assert restored.revision_source == "human"
+    assert replace(task, revision_source="conflict").revision_source == "conflict"
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("pushed_sha", "not-a-sha"),
+        ("pushed_sha", "A" * 40),
+        ("pushed_sha", "a" * 39),
+        ("pushed_sha", 123),
+        ("revision_source", "robot"),
+        ("send_back_rounds", -1),
+        ("send_back_rounds", "2"),
+        ("send_back_rounds", True),
+    ],
+)
+def test_send_back_fields_fail_closed_on_malformed_state(field: str, value: object) -> None:
+    raw = Task.from_issue(Issue(number=1, title="one")).to_dict()
+    raw[field] = value
+    with pytest.raises(ValueError):
+        Task.from_dict(raw)
+
+
+def test_needs_human_can_be_sent_back_to_revising() -> None:
+    task = Task(
+        task_id="github-1", issue_number=1, title="t", labels=(),
+        status=TaskState.NEEDS_HUMAN, pr=7,
+    )
+    assert task.transition(TaskState.REVISING).status is TaskState.REVISING

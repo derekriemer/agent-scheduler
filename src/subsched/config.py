@@ -200,6 +200,9 @@ class BillingConfig:
     unknown_mode: str = "disable"
 
 
+BRANCH_UPDATE_MODES = frozenset({"rebase", "merge"})
+
+
 @dataclass(frozen=True, slots=True)
 class ExecutionConfig:
     concurrency: int = 1
@@ -213,6 +216,8 @@ class ExecutionConfig:
     ci_monitoring: bool = False
     pr_review_enabled: bool = False
     max_review_cycles: int = 3
+    # #582: how an already-pushed task branch is brought up to date with its base.
+    branch_update: str = "rebase"
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,6 +379,7 @@ SECTION_KEYS: dict[str, frozenset[str]] = {
             "ci_monitoring",
             "pr_review_enabled",
             "max_review_cycles",
+            "branch_update",
         }
     ),
     "isolation": frozenset(
@@ -678,6 +684,9 @@ def _parse_execution_config(raw: Mapping[str, Any]) -> ExecutionConfig:
     max_review_cycles = _strict_pos_int(
         raw.get("max_review_cycles", 3), "execution.max_review_cycles"
     )
+    branch_update = raw.get("branch_update", "rebase")
+    if not isinstance(branch_update, str) or branch_update not in BRANCH_UPDATE_MODES:
+        raise ConfigError("execution.branch_update must be 'rebase' or 'merge'")
     return ExecutionConfig(
         concurrency=concurrency,
         max_agent_switches=max_switches,
@@ -690,6 +699,7 @@ def _parse_execution_config(raw: Mapping[str, Any]) -> ExecutionConfig:
         ci_monitoring=ci_monitoring,
         pr_review_enabled=pr_review_enabled,
         max_review_cycles=max_review_cycles,
+        branch_update=branch_update,
     )
 
 

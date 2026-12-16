@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from subsched.config import (
+    BRANCH_UPDATE_MODES,
     AgentSettings,
     IndependentAuditConfig,
     NativeIsolationConfig,
@@ -25,6 +26,7 @@ from subsched.github.checks import CICheckState, PRChecksStatus
 from subsched.github.pull_requests import MergedPrCheckKind, MergedPrCheckResult
 from subsched.human_approval import gate_policy
 from subsched.models import (
+    GIT_SHA_RE,
     AgentResult,
     AgentResultKind,
     Capacity,
@@ -201,6 +203,9 @@ class Scheduler:
         # automated review round in between).
         pr_review_enabled: bool = False,
         max_review_cycles: int = 3,
+        # #582: how an already-pushed branch is updated onto its base ("rebase" pushes
+        # with --force-with-lease, "merge" merges the base and pushes normally).
+        branch_update: str = "rebase",
         # #296: per-agent model policy (config `agents.<provider>.models`).
         agents: Mapping[str, AgentSettings] | None = None,
     ) -> None:
@@ -258,6 +263,9 @@ class Scheduler:
         self.max_plan_revisions = self.workflow.limits.max_plan_revisions
         self.pr_review_enabled = pr_review_enabled
         self.max_review_cycles = max_review_cycles
+        if branch_update not in BRANCH_UPDATE_MODES:
+            raise ValueError("branch_update must be 'rebase' or 'merge'")
+        self.branch_update = branch_update
         self._planning_stage_handler = PlanningStageHandler(self)
         from subsched.lease import LeaseManager
 
@@ -467,7 +475,10 @@ class Scheduler:
                     "recovered to READY_FOR_REVIEW"
                 )
                 pr_ready = with_pr.transition(TaskState.PR_READY, reason=reason)
-                ready_for_review = pr_ready.transition(TaskState.READY_FOR_REVIEW, reason=reason)
+                ready_for_review = replace(
+                    pr_ready.transition(TaskState.READY_FOR_REVIEW, reason=reason),
+                    revision_source=None,
+                )
                 return ready_for_review, reason
 
         # Otherwise, verification was interrupted; recover to READY (or
@@ -1010,7 +1021,16 @@ class Scheduler:
         # by the time Worker.run() and _handle_result() see this task, status is always
         # IN_PROGRESS, so dispatch_status is the only way to tell a PR_REVIEW/REVISING
         # dispatch apart from a normal one (see Task.dispatch_status docstring).
-        task = replace(task, dispatch_status=task.status)
+        # #582: a send-back keeps its revision prompt across a retry (RETRY -> READY after
+        # a failed verification) until it reaches READY_FOR_REVIEW again.
+        task = replace(
+            task,
+            dispatch_status=(
+                TaskState.REVISING
+                if task.status is TaskState.READY and task.revision_source is not None
+                else task.status
+            ),
+        )
         # #375: record the issue against this run's dispatch budget. Same-issue
         # re-dispatches (retry, verification retry, review/revision rounds) are
         # idempotent -- only distinct issues consume budget slots.
@@ -1055,6 +1075,43 @@ class Scheduler:
                 self._validate_worktree_path(task)
                 self._ensure_worktree_directory(task)
                 self._validate_worktree(task)
+
+            # #582: before a send-back dispatch, bring in commits pushed to the PR branch
+            # by someone else (fast-forward only) and record the remote head as the lease
+            # SHA; a conflict send-back also needs a current origin/<base> to merge. Any
+            # doubt fails closed to NEEDS_HUMAN without dispatching.
+            if (
+                task.dispatch_status is TaskState.REVISING
+                and task.revision_source is not None
+                and task.worktree is not None
+            ):
+                synced, sync_failure = self._prepare_send_back_worktree(task)
+                if sync_failure is not None:
+                    sync_escalated = task.transition(
+                        TaskState.NEEDS_HUMAN,
+                        current_agent=None,
+                        now=current,
+                        reason=sync_failure,
+                    )
+                    self.queue = self.queue.replace(sync_escalated)
+                    self._persist()
+                    self._log(
+                        "task_transition",
+                        level="ERROR",
+                        issue_number=sync_escalated.issue_number,
+                        agent=agent,
+                        task_id=sync_escalated.task_id,
+                        message=sync_failure,
+                        data={
+                            "from_state": task.status.value,
+                            "to_state": sync_escalated.status.value,
+                            "attempt": sync_escalated.attempt,
+                        },
+                    )
+                    self._backoff_step = 0
+                    return True
+                task = synced
+                self.queue = self.queue.replace(task)
 
             if task.worktree is not None:
                 bootstrap_task_files(Path(task.worktree), task, now=current)
@@ -1466,6 +1523,47 @@ class Scheduler:
         )
         self._persist()
 
+    def _prepare_send_back_worktree(self, task: Task) -> tuple[Task, str | None]:
+        """#582: sync a send-back task's worktree with its pushed PR branch (and, for a
+        conflict send-back, fetch the base). Returns the task with `pushed_sha` set to
+        the remote head, or a NEEDS_HUMAN reason."""
+        from subsched.github.conflict import (
+            BranchSyncKind,
+            RebaseResult,
+            fetch_base,
+            sync_pushed_branch,
+        )
+
+        if task.worktree is None:
+            return task, "send-back task has no worktree"
+        worktree_dir = Path(task.worktree)
+        branch_name = f"subsched/issue-{task.issue_number}"
+        sync = sync_pushed_branch(worktree_dir, branch_name)
+        self._log(
+            "send_back_sync",
+            issue_number=task.issue_number,
+            task_id=task.task_id,
+            data={"result_kind": sync.kind.value, "attempt": task.attempt},
+        )
+        if (
+            sync.kind is BranchSyncKind.FAILURE
+            or sync.head is None
+            or not GIT_SHA_RE.fullmatch(sync.head)
+        ):
+            return task, (
+                "could not sync the task worktree with the pushed PR branch before a "
+                f"send-back dispatch: {sync.reason or 'unknown remote head'}"
+            )
+        task = replace(task, pushed_sha=sync.head)
+        if task.revision_source == "conflict" and self.base_branch is not None:
+            fetched = fetch_base(worktree_dir, self.base_branch)
+            if isinstance(fetched, RebaseResult):
+                return task, (
+                    "could not fetch the base branch before a conflict send-back "
+                    f"dispatch: {fetched.output}"
+                )
+        return task, None
+
     def _finalize_verified_task(
         self, verifying: Task, agent: str, now: datetime, verification_summary: str
     ) -> Task:
@@ -1485,7 +1583,11 @@ class Scheduler:
             )
             return ready_for_review.transition(TaskState.COMPLETE, current_agent=agent, now=now)
 
-        from subsched.github.conflict import handle_rebase_outcome, rebase_onto_base
+        from subsched.github.conflict import (
+            handle_rebase_outcome,
+            merge_base_into,
+            rebase_onto_base,
+        )
         from subsched.github.pull_requests import (
             PullRequestResultKind,
             create_or_get_pull_request,
@@ -1504,8 +1606,18 @@ class Scheduler:
                 reason="base branch is unresolved; failing closed before git operations",
             )
 
-        rebase_result = rebase_onto_base(worktree_dir, base_branch=base_branch)
-        after_rebase, _rebase_msg = handle_rebase_outcome(verifying, rebase_result)
+        # #582: a branch the Scheduler already pushed (it has a PR, or a recorded push)
+        # must not be updated by a plain rebase + non-force push: the rewritten history
+        # would be rejected. A first push keeps the historical rebase + plain push.
+        already_pushed = verifying.pr is not None or verifying.pushed_sha is not None
+        use_merge = already_pushed and self.branch_update == "merge"
+        if use_merge:
+            rebase_result = merge_base_into(worktree_dir, base_branch=base_branch)
+        else:
+            rebase_result = rebase_onto_base(worktree_dir, base_branch=base_branch)
+        after_rebase, _rebase_msg = handle_rebase_outcome(
+            verifying, rebase_result, operation="merge" if use_merge else "rebase"
+        )
         self._log(
             "rebase",
             issue_number=verifying.issue_number,
@@ -1514,6 +1626,7 @@ class Scheduler:
             data={
                 "escalated": after_rebase.status is not verifying.status,
                 "attempt": verifying.attempt,
+                "mode": "merge" if use_merge else "rebase",
             },
         )
         if after_rebase.status is not verifying.status:
@@ -1634,20 +1747,48 @@ class Scheduler:
                 TaskState.NEEDS_HUMAN, current_agent=agent, now=now, reason=reason
             )
 
-        push_result = push_task_branch(worktree_dir, branch_name)
+        # #582: rewritten (rebased) history of an already-pushed branch is pushed only
+        # with a lease on the exact commit the Scheduler last pushed. Without a recorded
+        # SHA (state from before #582) never force: a plain push fails closed instead.
+        lease_sha = None if use_merge or not already_pushed else verifying.pushed_sha
+        # Only a well-formed commit id is ever recorded (and later used as a lease).
+        head_sha = git_head_commit(worktree_dir)
+        if head_sha is not None and not GIT_SHA_RE.fullmatch(head_sha):
+            head_sha = None
+        push_result = push_task_branch(
+            worktree_dir, branch_name, expected_remote_sha=lease_sha
+        )
         self._log(
             "push",
             issue_number=verifying.issue_number,
             agent=agent,
             task_id=verifying.task_id,
-            data={"result_kind": push_result.kind.value, "attempt": verifying.attempt},
+            data={
+                "result_kind": push_result.kind.value,
+                "attempt": verifying.attempt,
+                "force_with_lease": lease_sha is not None,
+            },
         )
+        if push_result.kind is PushResultKind.LEASE_REJECTED:
+            reason = (
+                f"{branch_name} changed on the remote since the Scheduler last pushed "
+                f"{lease_sha}; someone else pushed to it, so the rebased branch was not "
+                "force-pushed. Integrate the remote commits manually, then resolve."
+            )
+            return verifying.transition(
+                TaskState.NEEDS_HUMAN,
+                current_agent=agent,
+                now=now,
+                reason=reason,
+                reason_code="operator_decision_required",
+            )
         if push_result.kind is not PushResultKind.SUCCESS:
             reason = f"push failed ({push_result.kind.value}): {push_result.output}"
             return verifying.transition(
                 TaskState.NEEDS_HUMAN, current_agent=agent, now=now, reason=reason
             )
 
+        verifying = replace(verifying, pushed_sha=head_sha)
         pr_result = create_or_get_pull_request(
             verifying,
             branch_name,
@@ -1680,9 +1821,14 @@ class Scheduler:
         # #281: when pr_review_enabled, an automated review round runs first (see
         # _run_pr_reviews) -- READY_FOR_REVIEW is reached only via an APPROVE verdict
         # (or after human escalation), not unconditionally on every PR open/update.
-        if self.pr_review_enabled:
+        # #582: a revision a maintainer (or the reconcile conflict check) asked for goes
+        # straight back to the maintainer, never through another automated review round.
+        if self.pr_review_enabled and pr_ready.revision_source is None:
             return pr_ready.transition(TaskState.PR_REVIEW, current_agent=agent, now=now)
-        return pr_ready.transition(TaskState.READY_FOR_REVIEW, current_agent=agent, now=now)
+        return replace(
+            pr_ready.transition(TaskState.READY_FOR_REVIEW, current_agent=agent, now=now),
+            revision_source=None,
+        )
 
     # #145 code review: an externally-imposed interruption (capacity cutoff, timeout) is
     # not evidence the Agent failed to follow the handoff contract -- the Agent may have

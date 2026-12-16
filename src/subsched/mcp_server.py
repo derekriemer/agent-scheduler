@@ -398,15 +398,16 @@ def queue_issues(
     return {**details, "queued": added}
 
 
-def _github_repo(repository: Path) -> str:
-    from subsched.config import SchedulerConfig, load_config
-
+def _repository_config(repository: Path) -> SchedulerConfig:
     config_path = repository / "subsched.yaml"
-    cfg: SchedulerConfig
     try:
-        cfg = load_config(config_path) if config_path.is_file() else SchedulerConfig()
+        return load_config(config_path) if config_path.is_file() else SchedulerConfig()
     except ConfigError as error:
         raise McpToolError(f"invalid subsched.yaml: {error}") from error
+
+
+def _github_repo(repository: Path) -> str:
+    cfg = _repository_config(repository)
     if cfg.github.repo is None:
         raise McpToolError("github.repo is not configured in subsched.yaml")
     return cfg.github.repo
@@ -535,6 +536,25 @@ def resolve_needs_human(
     }
 
 
+def send_back(
+    issue_number: int, note: str, repository_path: str | None = None
+) -> dict[str, Any]:
+    """Send a READY_FOR_REVIEW or NEEDS_HUMAN task with a PR back to its agent (#582)."""
+    from subsched.send_back import SendBackError, send_back_task
+
+    store = _store_for(repository_path)
+    try:
+        res = send_back_task(store, issue_number, note=note)
+    except (SendBackError, SchedulerLockError, StateCorruptionError, ValueError) as error:
+        raise McpToolError(f"send-back failed: {error}") from error
+    return {
+        "issue_number": res.issue_number,
+        "status": res.new_status.value,
+        "round": res.round_number,
+        "note_file": res.note_file,
+    }
+
+
 def cancel_task(issue_number: int, repository_path: str | None = None) -> dict[str, Any]:
     """Cancel one task while preserving its worktree and handoff files."""
     store = _store_for(repository_path)
@@ -624,16 +644,21 @@ def reconcile_tasks(
 
     A task whose PR was merged advances to COMPLETE; a task whose PR was closed
     without being merged escalates to NEEDS_HUMAN; a task with an open PR is left
-    unchanged. Fails closed (no state mutation) on any `gh` error. Worktrees are
-    never pruned via MCP -- use `subsched reconcile --prune-worktrees` on the CLI.
+    unchanged unless it conflicts with its base (#582: sent back to the agent with
+    execution.branch_update merge, NEEDS_HUMAN with rebase). Fails closed (no state
+    mutation) on any `gh` error. Worktrees are never pruned via MCP -- use
+    `subsched reconcile --prune-worktrees` on the CLI.
     """
     from subsched.github.reconcile import (
         PrLifecycleFetchKind,
         fetch_pr_lifecycle_states,
+        materialize_conflict_send_backs,
         plan_reconciliation,
+        record_send_back_audits,
     )
 
     store = _store_for(repository_path)
+    branch_update = _repository_config(store.state_dir.parent).execution.branch_update
     resolved_repo = repo or _github_repo(store.state_dir.parent)
     try:
         # #398: fetch outside the store lock, then plan against freshly loaded tasks
@@ -648,6 +673,7 @@ def reconcile_tasks(
             return {
                 "reconciled_complete": 0,
                 "reconciled_needs_human": 0,
+                "reconciled_send_back": 0,
                 "unchanged": 0,
                 "dry_run": dry_run,
                 "items": [],
@@ -660,15 +686,21 @@ def reconcile_tasks(
             raise McpToolError(f"failed to fetch PR state from GitHub: {fetch.error}")
 
         with store.lock():
-            result = plan_reconciliation(store.load_tasks(), fetch.states)
+            tasks = store.load_tasks()
+            result = plan_reconciliation(
+                tasks, fetch.states, mergeable=fetch.mergeable, branch_update=branch_update
+            )
             if not dry_run:
+                result = materialize_conflict_send_backs(store, tasks, result)
                 store.save_tasks(result.updated_tasks, paused=store.is_paused())
+                record_send_back_audits(store, result)
     except (SchedulerLockError, StateCorruptionError) as error:
         raise McpToolError(f"reconciliation failed: {error}") from error
 
     return {
         "reconciled_complete": result.reconciled_complete,
         "reconciled_needs_human": result.reconciled_needs_human,
+        "reconciled_send_back": result.reconciled_send_back,
         "unchanged": result.unchanged,
         "dry_run": dry_run,
         "deferred_prs": list(fetch.deferred),
@@ -942,6 +974,28 @@ def build_server(options: ServerOptions) -> Any:
         )
 
     @server.tool(
+        name="subsched_send_back",
+        description=(
+            "Send a READY_FOR_REVIEW (or NEEDS_HUMAN) task whose PR is still open back to its "
+            "agent with a maintainer note (-> REVISING). Before the dispatch, commits pushed "
+            "to the PR branch by hand are fast-forwarded in. The PR stays open; the revised "
+            "branch is re-verified, pushed, and returned to READY_FOR_REVIEW without another "
+            "automated review round. Does not count toward max_review_cycles."
+        ),
+    )
+    def _send_back(
+        issue_number: int = Field(description="GitHub issue number of the task to send back."),
+        note: str = Field(
+            description=(
+                "Required, non-empty note telling the agent what to change. Written to "
+                ".ai/reviews/<issue>-h<round>.md in the task worktree."
+            )
+        ),
+        repository_path: str | None = Field(default=None, description=REPOSITORY_PATH_DESCRIPTION),
+    ) -> dict[str, Any]:
+        return send_back(issue_number, note, _default(repository_path))
+
+    @server.tool(
         name="subsched_cancel_task",
         description=(
             "Cancel one tracked task while preserving its worktree and handoff files for later "
@@ -994,7 +1048,10 @@ def build_server(options: ServerOptions) -> Any:
         description=(
             "Reconcile READY_FOR_REVIEW tasks against actual PR state on GitHub: a merged PR "
             "advances its task to COMPLETE, an unmerged closed PR escalates to NEEDS_HUMAN, and "
-            "an open PR leaves the task unchanged. Fails closed on any `gh` error. Set "
+            "an open PR leaves the task unchanged unless GitHub reports it CONFLICTING with "
+            "its base (then it is sent back to the agent when execution.branch_update is "
+            "'merge', or escalated to NEEDS_HUMAN when 'rebase'). Fails closed on any `gh` "
+            "error. Set "
             "dry_run=True to preview without mutating scheduler state."
         ),
     )

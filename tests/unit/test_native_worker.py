@@ -631,3 +631,27 @@ def test_native_worker_plan_review_claude_passes_flag(tmp_path: Path) -> None:
 
     req = mock_claude.execute.call_args[0][0]
     assert req.plan_review is True
+
+
+def test_native_worker_conflict_send_back_prompt_names_configured_base(tmp_path: Path) -> None:
+    """#582: the conflict send-back prompt must merge the configured base branch."""
+    from dataclasses import replace
+
+    mock_claude = MagicMock()
+    mock_claude.execute.return_value = AgentResult(AgentResultKind.PASS)
+    worker = NativeWorker(
+        claude_agent=mock_claude, codex_agent=MagicMock(), base_branch="develop"
+    )
+    task = Task.from_issue(Issue(number=101, title="Test")).with_worktree(str(tmp_path))
+    bootstrap_task_files(tmp_path, task)
+    task = replace(
+        task,
+        dispatch_status=TaskState.REVISING,
+        send_back_rounds=1,
+        revision_source="conflict",
+    )
+
+    worker.run(task, "claude")
+    prompt = mock_claude.execute.call_args[0][0].stdin_payload.decode("utf-8")
+    assert "git merge --no-edit origin/develop" in prompt
+    assert ".ai/reviews/101-h1.md" in prompt

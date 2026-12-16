@@ -366,7 +366,7 @@ You can connect `subsched` to your preferred AI coding assistant using either `u
 > If `agent-scheduler[mcp]` is installed in your active environment or via `pipx` / `uv tool install`, you can replace `"command": "uvx", "args": ["--from", "agent-scheduler[mcp]", "subsched", "mcp"]` with `"command": "subsched", "args": ["mcp"]`. To target a specific repository path when running outside its root, pass `"--repository", "/path/to/repo"` before `"mcp"` in the argument list.
 
 #### Exposed Tools, Resources, and Prompts
-- **Tools**: `subsched_get_status`, `subsched_inspect_task`, `subsched_queue_issues`, `subsched_trigger_dispatch` (returns a persistent `run_id`), `subsched_get_dispatch_run` (read-only lifecycle lookup), `subsched_init_repo`, `subsched_resolve_needs_human`, `subsched_cancel_task`, `subsched_reset_task`, `subsched_control`, `subsched_get_metrics`, `subsched_reconcile`. All tools accept an optional `repository_path`.
+- **Tools**: `subsched_get_status`, `subsched_inspect_task`, `subsched_queue_issues`, `subsched_trigger_dispatch` (returns a persistent `run_id`), `subsched_get_dispatch_run` (read-only lifecycle lookup), `subsched_init_repo`, `subsched_resolve_needs_human`, `subsched_send_back`, `subsched_cancel_task`, `subsched_reset_task`, `subsched_control`, `subsched_get_metrics`, `subsched_reconcile`. All tools accept an optional `repository_path`.
 
 `subsched_trigger_dispatch` reports `accepted` when the child launch is requested;
 that response does not imply the CLI started or completed. Query
@@ -650,6 +650,8 @@ stateDiagram-v2
     PR_REVIEW --> REVISING: Review REQUEST_CHANGES (cycles < max)
     PR_REVIEW --> NEEDS_HUMAN: Review REQUEST_CHANGES (cycles >= max)
     REVISING --> VERIFYING: Revisions complete
+    READY_FOR_REVIEW --> REVISING: subsched send-back, or reconcile finds a base conflict
+    NEEDS_HUMAN --> REVISING: subsched send-back (task still has its PR)
     READY_FOR_REVIEW --> COMPLETE: PR merged on GitHub
 ```
 
@@ -670,7 +672,50 @@ merge証拠がない場合は、次回読み込み時にレビュー待ちへ戻
 | **`IN_PROGRESS`** | Read-Write | Agent implements the planned solution following TDD (write failing tests first, then implementation). | Advances to `VERIFYING`. | Process error or timeout retries under failover rules. |
 | **`VERIFYING`** | Scheduler Quality Gate | The Scheduler executes `verification.commands` in a networkless worker-image container when `isolation.backend: container`; direct host execution is limited to explicitly disabled isolation. | Passes advance to `PR_REVIEW` (if enabled) or PR creation. | Test/lint failures return to `IN_PROGRESS` with error diagnostics. |
 | **`PR_REVIEW`** | Read-Only (Writable `.ai/reviews/`) | Reviewer agent inspects differential diff (`git diff origin/<base_branch>...HEAD`), runs tests, and persists report `.ai/reviews/<issue>-r<round>.md`. | `APPROVE` advances to PR creation and `READY_FOR_REVIEW`. | `REQUEST_CHANGES` advances to `REVISING` (up to `max_review_cycles`, then `NEEDS_HUMAN`). |
-| **`REVISING`** | Read-Write | Agent reads PR review findings and revises code and tests to address reviewer feedback. | Advances to `VERIFYING`. | Re-enters verification loop. |
+| **`REVISING`** | Read-Write | Agent reads PR review findings (`.ai/reviews/<issue>-r<round>.md`) or a send-back note (`.ai/reviews/<issue>-h<round>.md`) and revises code and tests. | Advances to `VERIFYING`; a send-back revision returns to `READY_FOR_REVIEW` without another `PR_REVIEW` round. | Re-enters verification loop. |
+
+### Sending an open PR back (send-back)
+
+`subsched send-back <issue> --note "<what to change>"` (MCP: `subsched_send_back`)
+moves a `READY_FOR_REVIEW` or `NEEDS_HUMAN` task whose PR is still open to `REVISING`.
+The PR stays open. The sanitized note is written to `.ai/reviews/<issue>-h<round>.md` in the task
+worktree (symlinked paths are refused) and recorded in `.ai/audit/send_backs.jsonl`.
+Right before that dispatch the Scheduler fetches `subsched/issue-<N>` from `origin`
+on the host. Commits pushed to the PR branch by hand are fast-forwarded into the worktree
+(`git merge --ff-only`, never a reset; refused if the worktree has uncommitted changes or
+untracked files outside `.ai/`), and the remote head is recorded as the last pushed SHA.
+Unpushed local commits on top of the remote head (a retry) are kept. A diverged or
+missing remote branch, or a failed fetch, moves the task to `NEEDS_HUMAN` without
+dispatching. The dispatch tells the agent that the maintainer sent the PR back and points
+it at that note; a retry after a failed verification keeps that prompt until the task
+is back in `READY_FOR_REVIEW`. The revised branch is re-verified, pushed with the `execution.branch_update`
+rules below, and returned to `READY_FOR_REVIEW` without an automated `PR_REVIEW` round,
+even when `pr_review_enabled` is true. Send-backs do not count toward
+`max_review_cycles`.
+
+### Updating an already-pushed branch (`execution.branch_update`)
+
+The first push of a task branch always rebases onto the freshly fetched base and pushes
+normally. Once the branch has been pushed (it has a PR or a recorded push), later
+updates follow `execution.branch_update`:
+
+- `rebase` (default): rebase onto the fetched base, re-run verification, then push with
+  `--force-with-lease=refs/heads/subsched/issue-<N>:<last pushed SHA>`. If someone else
+  pushed to the branch meanwhile, the lease is rejected and the task goes to
+  `NEEDS_HUMAN`; the Scheduler never retries or forces harder. Tasks from older state
+  without a recorded SHA are never force-pushed.
+- `merge`: `git merge --no-edit` the fetched base into the branch, re-run verification,
+  and push normally. Pushed history is never rewritten.
+
+A conflict during either update is aborted (`git rebase --abort` / `git merge --abort`)
+and the task goes to `NEEDS_HUMAN` with the conflicted files listed.
+
+`subsched reconcile` also reads each open PR's GitHub `mergeable` value. A PR GitHub
+reports as `CONFLICTING` is sent back to the agent with a Scheduler-written note when
+`branch_update` is `merge` (the base is fetched before that dispatch and the agent merges
+`origin/<base>` and resolves the conflicts). With `rebase` it goes to `NEEDS_HUMAN`,
+because an agent in container isolation can only add commits on top of the task branch
+and cannot rebase it. `UNKNOWN` or `MERGEABLE` leaves the task unchanged.
 
 Verification checkpoints distinguish timeout, output limit and unconfirmed cleanup.
 Summaries identify gates by execution order without persisting their command arguments.
@@ -801,6 +846,9 @@ execution:
   # Optional: automated PR review and revision rounds before completing the task
   pr_review_enabled: false
   max_review_cycles: 3
+  # How an already-pushed task branch is updated onto its base: rebase (default,
+  # force-with-lease on the last pushed SHA) or merge (never rewrites history).
+  branch_update: rebase
 
 queue:
   priority:
@@ -915,7 +963,9 @@ confirms the installed CLI advertises `--model` support for any agent with a con
 model, and fails closed (instead of silently dropping the flag or falling back to a
 different model) if it does not.
 
-`execution.pr_review_enabled` (default: `false`) activates the automated PR review and revision loop (`PR_REVIEW` → `REVISING`). When enabled, after the `VERIFYING` quality gate passes, the Scheduler dispatches a read-only reviewer agent that inspects the diff against `origin/<base_branch>` and emits a structured JSON verdict. `execution.max_review_cycles` (default: `3`) limits how many `REQUEST_CHANGES` → `REVISING` → `VERIFYING` → `PR_REVIEW` round-trips are allowed before failing closed to `NEEDS_HUMAN`.
+`execution.pr_review_enabled` (default: `false`) activates the automated PR review and revision loop (`PR_REVIEW` → `REVISING`). When enabled, after the `VERIFYING` quality gate passes, the Scheduler dispatches a read-only reviewer agent that inspects the diff against `origin/<base_branch>` and emits a structured JSON verdict. `execution.max_review_cycles` (default: `3`) limits how many `REQUEST_CHANGES` → `REVISING` → `VERIFYING` → `PR_REVIEW` round-trips are allowed before failing closed to `NEEDS_HUMAN`. Send-backs (`subsched send-back`, reconcile conflicts) are not counted.
+
+`execution.branch_update` (default: `rebase`, or `merge`; any other value fails configuration loading) decides how an already-pushed task branch is brought up to date with its base. See [Updating an already-pushed branch](#updating-an-already-pushed-branch-executionbranch_update).
 
 `isolation.backend: container` enables the mechanically verified Docker container sandbox for native agent execution (see the [Container Isolation Sandbox Architecture](#container-isolation-sandbox-architecture) section above). `isolation.image` and `isolation.proxy_image` must be absolute image references pinned by digest (`@sha256:...`). `execution.concurrency` must be `1` when container isolation is active. `subsched doctor` verifies all container isolation prerequisites without reading credential values.
 
@@ -976,7 +1026,7 @@ See this repository's own [`AGENTS.md`](AGENTS.md) and [`CLAUDE.md`](CLAUDE.md) 
 | `subsched status` | Display queue breakdown, cooldowns, and scheduler state (`-v` / `--verbose` for per-task detail) |
 | `subsched metrics` | Output Productivity, Reliability, and Capacity metrics (`--json`, `--report <file.md>`). "Attempted" counts only tasks that were actually dispatched (queued/waiting/never-run tasks are excluded; rates are `null`/`N/A` when nothing was attempted), and `agent_failure_switch_rate` excludes capacity-driven switches |
 | `subsched maintenance` | Diagnose state/log/quarantine/worktree/archive usage and explain per-worktree retention reasons. Non-mutating by default and with `--dry-run`; `--apply` archives only revalidated clean completed worktrees (`--json`) |
-| `subsched reconcile` | Reconcile `READY_FOR_REVIEW` tasks against actual PR state on GitHub (each tracked PR is fetched individually via `gh pr view`, at most 100 per run, without holding the scheduler lock during the `gh` calls; a task whose status or PR changed meanwhile is left untouched; any fetch failure leaves state untouched): a merged PR advances to `COMPLETE`, an unmerged closed PR escalates to `NEEDS_HUMAN`, an open PR is left unchanged. Optional `--prune-worktrees` removes a merged worktree only when it has no tracked changes or untracked files outside Scheduler-owned `.ai/` state (`--repo`, `--dry-run`, `--prune-worktrees`) |
+| `subsched reconcile` | Reconcile `READY_FOR_REVIEW` tasks against actual PR state on GitHub (each tracked PR is fetched individually via `gh pr view`, at most 100 per run, without holding the scheduler lock during the `gh` calls; a task whose status or PR changed meanwhile is left untouched; any fetch failure leaves state untouched): a merged PR advances to `COMPLETE`, an unmerged closed PR escalates to `NEEDS_HUMAN`, an open PR is left unchanged unless GitHub reports it `CONFLICTING` with its base (then it is sent back to the agent with `branch_update: merge`, or escalated to `NEEDS_HUMAN` with `rebase`; reported as `reconciled_send_back`). Optional `--prune-worktrees` removes a merged worktree only when it has no tracked changes or untracked files outside Scheduler-owned `.ai/` state (`--repo`, `--dry-run`, `--prune-worktrees`) |
 | `subsched pause` | Pause task execution cleanly after current step |
 | `subsched resume` | Resume scheduler execution from paused state |
 | `subsched cancel <id>` | Cancel a task and preserve its worktree files |
@@ -985,6 +1035,7 @@ See this repository's own [`AGENTS.md`](AGENTS.md) and [`CLAUDE.md`](CLAUDE.md) 
 | `subsched show-plan <id>` | Show an issue's plan, its prototype artifact directory and files, and the approve/reject commands |
 | `subsched approve-plan <id>` | Approve an `AWAITING_HUMAN_APPROVAL` plan → `READY` (`--note` guidance for the implementer, repeatable `--artifact <name>` to pick prototype files); audited in `.ai/audit/plan_approvals.jsonl` |
 | `subsched reject-plan <id> --note <text>` | Reject an `AWAITING_HUMAN_APPROVAL` plan → `READY`; the next dispatch re-plans with the note (does not consume `max_plan_revisions`) |
+| `subsched send-back <id> --note <text>` | Send a `READY_FOR_REVIEW` or `NEEDS_HUMAN` task with an open PR back to its agent (`REVISING`); hand-pushed PR-branch commits are fast-forwarded in before the dispatch; the note is written to `.ai/reviews/<id>-h<round>.md` and audited, and the revision returns to `READY_FOR_REVIEW` without another automated review |
 | `subsched restore-state <file>` | Safely restore scheduler state from a validated backup or quarantine snapshot (`--dry-run`) |
 | `subsched explain <id>` | Explain why an issue is or is not dispatchable, including unverified issues, a paused scheduler or active planning/verification, without modifying state or making paid probes (`--json`) |
 | `subsched mcp` | Run subsched as an MCP server over stdio (`agent-scheduler[mcp]`) |

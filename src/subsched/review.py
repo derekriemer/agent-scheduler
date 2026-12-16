@@ -156,6 +156,10 @@ def worktree_touched_unexpected_paths(
         f".ai/plans/{issue_number}.md",
     }
     prior_round_pattern = re.compile(rf"^\.ai/reviews/{re.escape(str(issue_number))}-r(\d+)\.md$")
+    # #582: Scheduler-written send-back notes for this issue, tolerated only untracked.
+    send_back_note_pattern = re.compile(
+        rf"^\.ai/reviews/{re.escape(str(issue_number))}-h[1-9]\d*\.md$"
+    )
     try:
         res = subprocess.run(
             ["git", "-C", str(worktree_dir), "status", "--porcelain", "-uall"],
@@ -190,6 +194,11 @@ def worktree_touched_unexpected_paths(
 
         # Untracked scaffold files created by Scheduler are tolerated
         if path in scaffold_paths:
+            if status_code != "??":
+                return True
+            continue
+
+        if send_back_note_pattern.match(path):
             if status_code != "??":
                 return True
             continue

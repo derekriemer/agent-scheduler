@@ -224,7 +224,11 @@ class NativeWorker:
             )
             read_only = True
         elif task.dispatch_status is TaskState.REVISING:
-            prompt = build_revision_prompt(task, verification_commands=self.verification_commands)
+            prompt = build_revision_prompt(
+                task,
+                verification_commands=self.verification_commands,
+                base_branch=self.base_branch,
+            )
             read_only = False
         else:
             prompt = build_worker_prompt(task, verification_commands=self.verification_commands)

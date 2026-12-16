@@ -320,3 +320,88 @@ def test_reconcile_leaves_task_that_left_ready_for_review_during_fetch(
 
     assert result.exit_code == 0, result.output
     assert store.load_tasks()[0].status is TaskState.NEEDS_HUMAN
+
+
+def _fake_gh_with_mergeable(state: str, mergeable: str) -> object:
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if argv[:3] != ["gh", "pr", "view"]:
+            return _real_run(argv, **kwargs)  # type: ignore[arg-type]
+        assert argv[-1] == "number,state,mergeable"
+        number = int(argv[3])
+        payload = f'{{"number": {number}, "state": "{state}", "mergeable": "{mergeable}"}}'
+        return subprocess.CompletedProcess(argv, 0, stdout=payload, stderr="")
+
+    return fake_run
+
+
+def _seed_with_worktree(repository: Path) -> Path:
+    store = JsonStateStore(repository)
+    store.init_directories()
+    worktree = store.worktrees_dir / "issue-5"
+    worktree.mkdir(parents=True)
+    store.save_tasks(
+        (
+            Task(
+                task_id="github-5",
+                issue_number=5,
+                title="Task 5",
+                labels=(),
+                status=TaskState.READY_FOR_REVIEW,
+                pr=50,
+                worktree=str(worktree),
+            ),
+        )
+    )
+    return worktree
+
+
+def test_reconcile_sends_conflicting_pr_back_in_merge_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#582: an OPEN PR that conflicts with its base is queued back to the agent."""
+    worktree = _seed_with_worktree(tmp_path)
+    config = tmp_path / "subsched.yaml"
+    config.write_text(
+        "github:\n  repo: owner/project\nexecution:\n  branch_update: merge\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(subprocess, "run", _fake_gh_with_mergeable("OPEN", "CONFLICTING"))
+
+    dry = invoke(tmp_path, "reconcile", "--config", str(config), "--dry-run")
+    assert dry.exit_code == 0, dry.output
+    assert "reconciled_send_back=1" in dry.output
+    assert not (worktree / ".ai" / "reviews").exists()
+    assert JsonStateStore(tmp_path).load_tasks()[0].status is TaskState.READY_FOR_REVIEW
+
+    result = invoke(tmp_path, "reconcile", "--config", str(config))
+    assert result.exit_code == 0, result.output
+    assert "READY_FOR_REVIEW -> SEND_BACK" in result.output
+    assert "reconciled_send_back=1" in result.output
+    task = JsonStateStore(tmp_path).load_tasks()[0]
+    assert task.status is TaskState.REVISING
+    assert task.revision_source == "conflict"
+    assert (worktree / ".ai" / "reviews" / "5-h1.md").is_file()
+    assert (tmp_path / ".ai" / "audit" / "send_backs.jsonl").is_file()
+
+
+def test_reconcile_conflicting_pr_needs_human_in_rebase_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_with_worktree(tmp_path)
+    monkeypatch.setattr(subprocess, "run", _fake_gh_with_mergeable("OPEN", "CONFLICTING"))
+    result = invoke(tmp_path, "reconcile", "--repo", "owner/project")
+    assert result.exit_code == 0, result.output
+    assert "reconciled_needs_human=1" in result.output
+    assert JsonStateStore(tmp_path).load_tasks()[0].status is TaskState.NEEDS_HUMAN
+
+
+@pytest.mark.parametrize("mergeable", ["UNKNOWN", "MERGEABLE"])
+def test_reconcile_unknown_or_mergeable_pr_is_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mergeable: str
+) -> None:
+    _seed_with_worktree(tmp_path)
+    monkeypatch.setattr(subprocess, "run", _fake_gh_with_mergeable("OPEN", mergeable))
+    result = invoke(tmp_path, "reconcile", "--repo", "owner/project")
+    assert result.exit_code == 0, result.output
+    assert "unchanged=1" in result.output
+    assert JsonStateStore(tmp_path).load_tasks()[0].status is TaskState.READY_FOR_REVIEW

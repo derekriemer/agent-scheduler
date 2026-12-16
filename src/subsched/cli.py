@@ -42,8 +42,10 @@ from subsched.github.reconcile import (
     ReconcileAction,
     WorktreePruneKind,
     fetch_pr_lifecycle_states,
+    materialize_conflict_send_backs,
     plan_reconciliation,
     prune_worktree_if_clean,
+    record_send_back_audits,
 )
 from subsched.init import InitError, build_scaffold_plan, write_scaffold_plan
 from subsched.maintenance import MaintenanceError, apply_archive_plan, build_maintenance_report
@@ -599,6 +601,7 @@ def run(
             merged_pr_checker=merged_pr_checker,
             pr_review_enabled=cfg.execution.pr_review_enabled,
             max_review_cycles=cfg.execution.max_review_cycles,
+            branch_update=cfg.execution.branch_update,
             workflow=cfg.workflow,
             agents=cfg.agents,
         )
@@ -1024,7 +1027,9 @@ def reconcile(
 
     A task whose PR was merged advances to COMPLETE; a task whose PR was closed
     without being merged escalates to NEEDS_HUMAN; a task with an open PR is left
-    unchanged. Fails closed (no state mutation, non-zero exit) on any `gh` error.
+    unchanged, unless GitHub reports it CONFLICTING with its base: then it is sent back
+    to the agent (execution.branch_update: merge) or escalated to NEEDS_HUMAN (rebase).
+    Fails closed (no state mutation, non-zero exit) on any `gh` error.
     """
     context: Context = ctx.obj
     try:
@@ -1070,7 +1075,14 @@ def reconcile(
 
         with context.store.lock():
             tasks = context.store.load_tasks()
-            result = plan_reconciliation(tasks, fetch.states)
+            result = plan_reconciliation(
+                tasks,
+                fetch.states,
+                mergeable=fetch.mergeable,
+                branch_update=cfg.execution.branch_update,
+            )
+            if not dry_run:
+                result = materialize_conflict_send_backs(context.store, tasks, result)
             for item in result.items:
                 typer.echo(
                     f"#{item.issue_number} PR #{item.pr}: "
@@ -1079,6 +1091,7 @@ def reconcile(
             typer.echo(
                 f"\nreconciled_complete={result.reconciled_complete} "
                 f"reconciled_needs_human={result.reconciled_needs_human} "
+                f"reconciled_send_back={result.reconciled_send_back} "
                 f"unchanged={result.unchanged}"
             )
 
@@ -1087,6 +1100,7 @@ def reconcile(
                 return
 
             context.store.save_tasks(result.updated_tasks, paused=context.store.is_paused())
+            record_send_back_audits(context.store, result)
     except (SchedulerLockError, StateCorruptionError) as error:
         typer.echo(f"State error: {error}", err=True)
         raise typer.Exit(1) from error
@@ -1370,6 +1384,44 @@ def reject_plan_command(
         typer.echo(f"State error: {error}", err=True)
         raise typer.Exit(1) from error
     typer.echo(f"Rejected plan for issue #{issue}; task is {task.status.value} for re-planning")
+
+
+@app.command("send-back")
+def send_back(
+    ctx: typer.Context,
+    issue: Annotated[
+        int,
+        typer.Argument(
+            help="Issue number (READY_FOR_REVIEW or NEEDS_HUMAN, with a PR) to send back", min=1
+        ),
+    ],
+    note: Annotated[
+        str, typer.Option("--note", help="What the agent must change; written for the agent")
+    ],
+) -> None:
+    """Send an open PR's task back to the agent (READY_FOR_REVIEW/NEEDS_HUMAN -> REVISING).
+
+    The PR stays open. The note is written to .ai/reviews/<issue>-h<round>.md in the
+    task worktree for the next dispatch; the revised branch is re-verified, pushed, and
+    returned to READY_FOR_REVIEW without another automated review round.
+    """
+    from subsched.send_back import SendBackError, send_back_task
+
+    context: Context = ctx.obj
+    try:
+        res = send_back_task(context.store, issue, note=note)
+    except SendBackError as error:
+        typer.echo(f"Send-back error: {error}", err=True)
+        raise typer.Exit(1) from error
+    except (SchedulerLockError, StateCorruptionError) as error:
+        typer.echo(f"State error: {error}", err=True)
+        raise typer.Exit(1) from error
+
+    typer.echo(
+        f"Sent back issue #{res.issue_number} "
+        f"({res.previous_status.value} -> {res.new_status.value}); "
+        f"note written to {res.note_file}"
+    )
 
 
 @app.command("restore-state")
