@@ -92,3 +92,30 @@ execution:
         ["--repository", str(tmp_path), "run", "--config", str(config_file), "--dry-run"],
     )
     assert run_res.exit_code == 0, run_res.output
+
+
+def test_cli_run_wires_branch_update_into_scheduler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#582: execution.branch_update must reach the Scheduler, not just parse."""
+    import subsched.cli as cli_mod
+    from subsched.github.issues import GitHubIssueSource
+
+    monkeypatch.setattr(GitHubIssueSource, "list_open", lambda self, repo, **kwargs: ())
+    captured: dict[str, object] = {}
+
+    def fake_scheduler(**kwargs: object) -> object:
+        captured.update(kwargs)
+        raise ValueError("stop after capture")
+
+    monkeypatch.setattr(cli_mod, "Scheduler", fake_scheduler)
+    config_file = tmp_path / "scheduler.yaml"
+    config_file.write_text(
+        "github:\n  repo: owner/project\nexecution:\n  branch_update: merge\n",
+        encoding="utf-8",
+    )
+    runner.invoke(
+        app,
+        ["--repository", str(tmp_path), "run", "--config", str(config_file), "--dry-run"],
+    )
+    assert captured.get("branch_update") == "merge"

@@ -26,12 +26,10 @@ class RebaseResult:
     output: str = ""
 
 
-def rebase_onto_base(
-    worktree_dir: Path,
-    base_branch: str = "main",
-    timeout_seconds: float = 60.0,
-) -> RebaseResult:
-    """Fetch and rebase onto the latest remote base, aborting cleanly on conflict."""
+def _fetch_base(
+    worktree_dir: Path, base_branch: str, timeout_seconds: float
+) -> str | RebaseResult:
+    """Validate and fetch `base_branch`; return its remote-tracking ref or a FAILURE."""
     try:
         validated_base = validate_base_branch(base_branch)
     except ConfigError as error:
@@ -61,15 +59,20 @@ def rebase_onto_base(
             status=RebaseStatus.FAILURE,
             output="fetch failed; output hidden",
         )
+    return f"refs/remotes/origin/{validated_base}"
 
-    remote_base_ref = f"refs/remotes/origin/{validated_base}"
-    rebase_env = git_safe_env()
-    rebase_env["LC_ALL"] = "C"
+
+def _run_update(
+    worktree_dir: Path, argv: list[str], abort_argv: list[str], label: str, timeout_seconds: float
+) -> RebaseResult:
+    """Run a rebase/merge; on failure list conflicted files and always abort cleanly."""
+    update_env = git_safe_env()
+    update_env["LC_ALL"] = "C"
     try:
         proc = subprocess.run(
-            ["git", "rebase", remote_base_ref],
+            argv,
             cwd=str(worktree_dir),
-            env=rebase_env,
+            env=update_env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -80,7 +83,7 @@ def rebase_onto_base(
     except (OSError, subprocess.TimeoutExpired) as err:
         return RebaseResult(
             status=RebaseStatus.FAILURE,
-            output=f"rebase execution failed: {err}",
+            output=f"{label} execution failed: {err}",
         )
 
     output = f"{proc.stdout}\n{proc.stderr}"
@@ -113,10 +116,10 @@ def rebase_onto_base(
         if diff_proc.returncode == 0 and diff_proc.stdout.strip():
             conflicted_files = [f.strip() for f in diff_proc.stdout.splitlines() if f.strip()]
 
-    # Always abort rebase to leave worktree in a clean recoverable state
+    # Always abort to leave worktree in a clean recoverable state
     with contextlib.suppress(Exception):
         subprocess.run(
-            ["git", "rebase", "--abort"],
+            abort_argv,
             cwd=str(worktree_dir),
             env=git_safe_env(),
             stdin=subprocess.DEVNULL,
@@ -136,15 +139,54 @@ def rebase_onto_base(
     return RebaseResult(status=RebaseStatus.FAILURE, output=clean_output)
 
 
-def handle_rebase_outcome(task: Task, result: RebaseResult) -> tuple[Task, str]:
-    """Transition task according to rebase outcome."""
+def rebase_onto_base(
+    worktree_dir: Path,
+    base_branch: str = "main",
+    timeout_seconds: float = 60.0,
+) -> RebaseResult:
+    """Fetch and rebase onto the latest remote base, aborting cleanly on conflict."""
+    remote_base_ref = _fetch_base(worktree_dir, base_branch, timeout_seconds)
+    if isinstance(remote_base_ref, RebaseResult):
+        return remote_base_ref
+    return _run_update(
+        worktree_dir,
+        ["git", "rebase", remote_base_ref],
+        ["git", "rebase", "--abort"],
+        "rebase",
+        timeout_seconds,
+    )
+
+
+def merge_base_into(
+    worktree_dir: Path,
+    base_branch: str = "main",
+    timeout_seconds: float = 60.0,
+) -> RebaseResult:
+    """#582: fetch the remote base and merge it into the task branch without rewriting
+    already-pushed history, aborting cleanly (`git merge --abort`) on conflict."""
+    remote_base_ref = _fetch_base(worktree_dir, base_branch, timeout_seconds)
+    if isinstance(remote_base_ref, RebaseResult):
+        return remote_base_ref
+    return _run_update(
+        worktree_dir,
+        ["git", "merge", "--no-edit", remote_base_ref],
+        ["git", "merge", "--abort"],
+        "merge",
+        timeout_seconds,
+    )
+
+
+def handle_rebase_outcome(
+    task: Task, result: RebaseResult, *, operation: str = "rebase"
+) -> tuple[Task, str]:
+    """Transition task according to rebase (or #582 merge) outcome."""
     if result.status in {RebaseStatus.SUCCESS, RebaseStatus.ALREADY_UP_TO_DATE}:
         if task.status == TaskState.NEEDS_REBASE:
             return (
                 task.transition(TaskState.READY),
-                "rebase completed cleanly; transitioned to READY",
+                f"{operation} completed cleanly; transitioned to READY",
             )
-        return task, "rebase completed cleanly"
+        return task, f"{operation} completed cleanly"
     elif result.status == RebaseStatus.CONFLICT:
         files = list(result.conflicted_files)
         msg = f"merge conflict detected in {files}; escalated to NEEDS_HUMAN"
@@ -157,7 +199,7 @@ def handle_rebase_outcome(task: Task, result: RebaseResult) -> tuple[Task, str]:
             return task, msg
         return task.transition(TaskState.FAILED), msg
     else:
-        msg = f"rebase failed: {result.output}; escalated to NEEDS_HUMAN"
+        msg = f"{operation} failed: {result.output}; escalated to NEEDS_HUMAN"
         if TaskState.NEEDS_HUMAN in ALLOWED_TRANSITIONS.get(task.status, frozenset()):
             return task.transition(TaskState.NEEDS_HUMAN, reason=msg), msg
         if task.status == TaskState.IN_PROGRESS:

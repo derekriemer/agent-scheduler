@@ -13,6 +13,9 @@ from subsched.gitenv import git_safe_env
 class PushResultKind(StrEnum):
     SUCCESS = "SUCCESS"
     NON_FAST_FORWARD = "NON_FAST_FORWARD"
+    # #582: a --force-with-lease push found the remote branch at a different commit than
+    # the one the Scheduler last pushed (someone else pushed). Never retried or forced.
+    LEASE_REJECTED = "LEASE_REJECTED"
     PERMISSION_DENIED = "PERMISSION_DENIED"
     DISALLOWED_BRANCH = "DISALLOWED_BRANCH"
     FAILURE = "FAILURE"
@@ -43,8 +46,14 @@ def push_task_branch(
     remote: str = "origin",
     env: dict[str, str] | None = None,
     timeout_seconds: float = 60.0,
+    expected_remote_sha: str | None = None,
 ) -> PushResult:
-    """Push task branch to remote safely with explicit validations."""
+    """Push task branch to remote safely with explicit validations.
+
+    With `expected_remote_sha` (#582), the push may replace rewritten history, but only
+    via `--force-with-lease=refs/heads/<branch>:<sha>`: git refuses it unless the remote
+    branch still points at exactly that commit. Protected names are refused either way.
+    """
     if not validate_branch_name(branch_name):
         return PushResult(
             kind=PushResultKind.DISALLOWED_BRANCH,
@@ -58,7 +67,16 @@ def push_task_branch(
             branch=branch_name,
         )
 
-    argv = ("git", "push", "-u", "--", remote, f"HEAD:refs/heads/{branch_name}")
+    lease: tuple[str, ...] = ()
+    if expected_remote_sha is not None:
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", expected_remote_sha):
+            return PushResult(
+                kind=PushResultKind.FAILURE,
+                output="refusing to force-push with a malformed lease commit",
+                branch=branch_name,
+            )
+        lease = (f"--force-with-lease=refs/heads/{branch_name}:{expected_remote_sha}",)
+    argv = ("git", "push", "-u", *lease, "--", remote, f"HEAD:refs/heads/{branch_name}")
     try:
         res = subprocess.run(
             argv,
@@ -86,6 +104,10 @@ def push_task_branch(
         return PushResult(kind=PushResultKind.SUCCESS, output=clean_output, branch=branch_name)
 
     lower_out = clean_output.casefold()
+    if expected_remote_sha is not None and "stale info" in lower_out:
+        return PushResult(
+            kind=PushResultKind.LEASE_REJECTED, output=clean_output, branch=branch_name
+        )
     if "[rejected]" in lower_out or "non-fast-forward" in lower_out:
         return PushResult(
             kind=PushResultKind.NON_FAST_FORWARD, output=clean_output, branch=branch_name

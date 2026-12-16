@@ -83,6 +83,13 @@ NEEDS_HUMAN_REASON_CODES = frozenset(
 )
 
 
+# #582: why a task is in (or came from) a REVISING round that was not started by the
+# automated PR_REVIEW gate. "human" = `subsched send-back`; "conflict" = reconcile found
+# the open PR conflicting with its base branch. None = automated review (or no revision).
+REVISION_SOURCES = frozenset({"human", "conflict"})
+GIT_SHA_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
 class StateTransitionError(ValueError):
     pass
 
@@ -232,6 +239,9 @@ ALLOWED_TRANSITIONS: dict[TaskState, frozenset[TaskState]] = {
     TaskState.READY_FOR_REVIEW: frozenset(
         {
             TaskState.COMPLETE,
+            # #582: a maintainer send-back (or a reconcile-detected base conflict) puts
+            # the open PR's task back in front of a worker without closing the PR.
+            TaskState.REVISING,
             TaskState.NEEDS_REBASE,
             TaskState.NEEDS_HUMAN,
             TaskState.CANCELLED,
@@ -417,8 +427,26 @@ class Task:
     ci_result: str | None = None
     completion_kind: str | None = None
     resolution_note: str | None = None
+    # #582: the exact commit the Scheduler last pushed to subsched/issue-N. Used as the
+    # --force-with-lease expectation when an already-pushed branch is rebased, so a push
+    # made by anyone else in the meantime is never overwritten.
+    pushed_sha: str | None = None
+    # #582: number of send-back rounds (human or reconcile conflict). Names the
+    # `.ai/reviews/{N}-h{k}.md` note file; never counted against max_review_cycles.
+    send_back_rounds: int = 0
+    # #582: see REVISION_SOURCES.
+    revision_source: str | None = None
 
     def __post_init__(self) -> None:
+        if self.pushed_sha is not None and (
+            not isinstance(self.pushed_sha, str) or not GIT_SHA_RE.fullmatch(self.pushed_sha)
+        ):
+            raise ValueError("invalid pushed_sha")
+        # type() rather than isinstance(): a bool must not pass as a round count.
+        if type(self.send_back_rounds) is not int or self.send_back_rounds < 0:
+            raise ValueError("invalid send_back_rounds")
+        if self.revision_source is not None and self.revision_source not in REVISION_SOURCES:
+            raise ValueError("invalid revision_source")
         if self.ci_result not in (None, "PASS", "FAIL", "PENDING", "UNKNOWN"):
             raise ValueError("invalid ci_result")
         if self.completion_kind not in (None, "merged"):
@@ -524,6 +552,9 @@ class Task:
             "ci_result": self.ci_result,
             "completion_kind": self.completion_kind,
             "resolution_note": self.resolution_note,
+            "pushed_sha": self.pushed_sha,
+            "send_back_rounds": self.send_back_rounds,
+            "revision_source": self.revision_source,
         }
 
     @classmethod
@@ -581,6 +612,9 @@ class Task:
                 ci_result=value.get("ci_result"),
                 completion_kind=value.get("completion_kind"),
                 resolution_note=value.get("resolution_note"),
+                pushed_sha=value.get("pushed_sha"),
+                send_back_rounds=value.get("send_back_rounds", 0),
+                revision_source=value.get("revision_source"),
             )
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError("invalid task state") from error

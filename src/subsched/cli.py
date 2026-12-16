@@ -599,6 +599,7 @@ def run(
             merged_pr_checker=merged_pr_checker,
             pr_review_enabled=cfg.execution.pr_review_enabled,
             max_review_cycles=cfg.execution.max_review_cycles,
+            branch_update=cfg.execution.branch_update,
             workflow=cfg.workflow,
             agents=cfg.agents,
         )

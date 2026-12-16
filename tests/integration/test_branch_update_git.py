@@ -1,0 +1,157 @@
+"""#582: real-git coverage for updating an already-pushed task branch."""
+
+from __future__ import annotations
+
+import subprocess
+from datetime import UTC, datetime
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from subsched.github.pull_requests import PullRequestInfo, PullRequestResult, PullRequestResultKind
+from subsched.models import AgentResult, AgentResultKind, Capacity, CapacityState, Issue, TaskState
+from subsched.router import AgentConfig, Router
+from subsched.scheduler import Scheduler
+from subsched.storage import JsonStateStore
+from subsched.tasks.worktree import GitWorktreeAdapter
+
+
+def _available() -> Capacity:
+    return Capacity(
+        agent="claude",
+        state=CapacityState.AVAILABLE,
+        observed_at=datetime.now(UTC),
+        source="provider",
+        confidence="high",
+    )
+
+
+def _git(cwd: Path, *args: str) -> str:
+    r = subprocess.run(["git", "-C", str(cwd), *args], text=True, capture_output=True, check=True)
+    return r.stdout.strip()
+
+
+def _identity(path: Path, name: str) -> None:
+    _git(path, "config", "user.name", name)
+    _git(path, "config", "user.email", f"{name.lower()}@example.invalid")
+
+
+class _CommittingWorker:
+    def __init__(self) -> None:
+        self.rounds = 0
+
+    def run(self, task, agent):  # type: ignore[no-untyped-def]
+        self.rounds += 1
+        wt = Path(task.worktree)
+        (wt / f"work{self.rounds}.txt").write_text(f"{self.rounds}\n", encoding="utf-8")
+        _git(wt, "add", f"work{self.rounds}.txt")
+        _git(wt, "commit", "-m", f"task work {self.rounds}")
+        return AgentResult(AgentResultKind.PASS)
+
+
+def _setup(tmp_path: Path, mode: str) -> tuple[Path, Path, Path, Scheduler]:
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    _git(seed, "init", "-b", "main")
+    _identity(seed, "Seed")
+    (seed / ".gitignore").write_text(".ai/\n", encoding="utf-8")
+    _git(seed, "add", ".")
+    _git(seed, "commit", "-m", "init")
+    remote = tmp_path / "origin.git"
+    subprocess.run(["git", "clone", "--bare", str(seed), str(remote)], check=True,
+                   capture_output=True)
+    _git(seed, "remote", "add", "origin", str(remote))
+    _git(seed, "fetch", "origin")
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", str(remote), str(clone)], check=True, capture_output=True)
+    _identity(clone, "Sched")
+    scheduler = Scheduler(
+        store=JsonStateStore(clone),
+        router=Router([AgentConfig("claude", 100)]),
+        worker=_CommittingWorker(),
+        worktree_root=clone / ".ai" / "worktrees",
+        worktree_adapter=GitWorktreeAdapter(clone, clone / ".ai" / "worktrees"),
+        verification_commands=("true",),
+        push_enabled=True,
+        create_pr_enabled=True,
+        repo="audit/fixture",
+        base_branch="main",
+        branch_update=mode,
+    )
+    scheduler.discover((Issue(1, "Task one"),))
+    return seed, remote, clone, scheduler
+
+
+def _advance_main(seed: Path, name: str) -> None:
+    (seed / name).write_text("base\n", encoding="utf-8")
+    _git(seed, "add", name)
+    _git(seed, "commit", "-m", f"base {name}")
+    _git(seed, "push", "origin", "main")
+
+
+def _send_back(scheduler: Scheduler) -> None:
+    task = scheduler.tasks[0]
+    scheduler.queue = scheduler.queue.replace(task.transition(TaskState.REVISING))
+
+
+_FAKE_PR = PullRequestResult(
+    PullRequestResultKind.SUCCESS,
+    PullRequestInfo(9, "https://example.invalid/pr/9", "fixture", "fixture"),
+)
+
+
+@pytest.mark.parametrize("mode", ["rebase", "merge"])
+def test_already_pushed_branch_is_updated_after_base_moves(tmp_path: Path, mode: str) -> None:
+    seed, remote, _clone, scheduler = _setup(tmp_path, mode)
+    with patch("subsched.github.pull_requests.create_or_get_pull_request", return_value=_FAKE_PR):
+        scheduler.tick([_available()])
+        first = scheduler.tasks[0]
+        assert first.status is TaskState.READY_FOR_REVIEW
+        remote_head = _git(remote, "rev-parse", "refs/heads/subsched/issue-1")
+        assert first.pushed_sha == remote_head
+
+        _advance_main(seed, "base1.txt")
+        _send_back(scheduler)
+        scheduler.tick([_available()])
+
+    task = scheduler.tasks[0]
+    assert task.status is TaskState.READY_FOR_REVIEW, task.needs_human_reason
+    new_remote = _git(remote, "rev-parse", "refs/heads/subsched/issue-1")
+    assert task.pushed_sha == new_remote != remote_head
+    files = _git(remote, "ls-tree", "--name-only", new_remote).splitlines()
+    assert {"base1.txt", "work1.txt", "work2.txt"} <= set(files)
+    is_ancestor = subprocess.run(
+        ["git", "-C", str(remote), "merge-base", "--is-ancestor", remote_head, new_remote]
+    ).returncode == 0
+    # merge never rewrites pushed history; rebase does (and needed the lease).
+    assert is_ancestor is (mode == "merge")
+
+
+def test_rebase_mode_never_overwrites_someone_elses_push(tmp_path: Path) -> None:
+    seed, remote, _clone, scheduler = _setup(tmp_path, "rebase")
+    with patch("subsched.github.pull_requests.create_or_get_pull_request", return_value=_FAKE_PR):
+        scheduler.tick([_available()])
+        assert scheduler.tasks[0].status is TaskState.READY_FOR_REVIEW
+
+        human = tmp_path / "human"
+        subprocess.run(
+            ["git", "clone", "-b", "subsched/issue-1", str(remote), str(human)],
+            check=True, capture_output=True,
+        )
+        _identity(human, "Human")
+        (human / "human.txt").write_text("mine\n", encoding="utf-8")
+        _git(human, "add", "human.txt")
+        _git(human, "commit", "-m", "human fix")
+        _git(human, "push", "origin", "subsched/issue-1")
+        human_head = _git(human, "rev-parse", "HEAD")
+
+        _advance_main(seed, "base1.txt")
+        _send_back(scheduler)
+        scheduler.tick([_available()])
+
+    task = scheduler.tasks[0]
+    assert task.status is TaskState.NEEDS_HUMAN
+    assert task.needs_human_reason is not None
+    assert "someone else pushed" in task.needs_human_reason
+    assert _git(remote, "rev-parse", "refs/heads/subsched/issue-1") == human_head

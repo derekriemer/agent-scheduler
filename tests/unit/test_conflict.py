@@ -321,3 +321,91 @@ def test_handle_rebase_outcome() -> None:
     assert updated_f.status == TaskState.FAILED
     updated_f2, _ = handle_rebase_outcome(failed_task, fail_result)
     assert updated_f2.status == TaskState.FAILED
+
+
+def _commit(cwd: Path, name: str, content: str, message: str) -> None:
+    (cwd / name).write_text(content, encoding="utf-8")
+    subprocess.run(["git", "add", name], cwd=cwd, check=True)
+    subprocess.run(["git", "commit", "-m", message], cwd=cwd, check=True, capture_output=True)
+
+
+def _head(cwd: Path) -> str:
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=cwd, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def test_merge_base_into_creates_descendant_merge_commit(
+    git_repo_with_branch: tuple[Path, Path],
+) -> None:
+    from subsched.github.conflict import merge_base_into
+
+    repo_dir, feature_dir = git_repo_with_branch
+    _commit(feature_dir, "feature.txt", "feature\n", "feature commit")
+    before = _head(feature_dir)
+    _commit(repo_dir, "other.txt", "other\n", "main commit")
+    subprocess.run(["git", "push", "origin", "main"], cwd=repo_dir, check=True,
+                   capture_output=True)
+
+    result = merge_base_into(feature_dir, base_branch="main")
+
+    assert result.status is RebaseStatus.SUCCESS
+    after = _head(feature_dir)
+    assert after != before
+    # The pushed commit stays an ancestor: no history rewrite.
+    ancestor = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", before, after], cwd=feature_dir
+    )
+    assert ancestor.returncode == 0
+    assert (feature_dir / "other.txt").is_file()
+
+
+def test_merge_base_into_up_to_date(git_repo_with_branch: tuple[Path, Path]) -> None:
+    from subsched.github.conflict import merge_base_into
+
+    _repo_dir, feature_dir = git_repo_with_branch
+    _commit(feature_dir, "feature.txt", "feature\n", "feature commit")
+    before = _head(feature_dir)
+    result = merge_base_into(feature_dir, base_branch="main")
+    assert result.status is RebaseStatus.ALREADY_UP_TO_DATE
+    assert _head(feature_dir) == before
+
+
+def test_merge_base_into_conflict_aborts_and_lists_files(
+    git_repo_with_branch: tuple[Path, Path],
+) -> None:
+    from subsched.github.conflict import merge_base_into
+
+    repo_dir, feature_dir = git_repo_with_branch
+    _commit(repo_dir, "README.md", "# Main Branch\nfrom main\n", "main edit")
+    subprocess.run(["git", "push", "origin", "main"], cwd=repo_dir, check=True,
+                   capture_output=True)
+    _commit(feature_dir, "README.md", "# Main Branch\nfrom feature\n", "feature edit")
+    before = _head(feature_dir)
+
+    result = merge_base_into(feature_dir, base_branch="main")
+
+    assert result.status is RebaseStatus.CONFLICT
+    assert result.conflicted_files == ("README.md",)
+    assert _head(feature_dir) == before
+    status = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=feature_dir, capture_output=True, text=True,
+        check=True,
+    )
+    assert status.stdout.strip() == ""
+    merge_head = subprocess.run(
+        ["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=feature_dir,
+        capture_output=True,
+    )
+    assert merge_head.returncode != 0
+
+
+def test_merge_base_into_invalid_branch_and_fetch_failure(tmp_path: Path) -> None:
+    from subsched.github.conflict import merge_base_into
+
+    assert merge_base_into(tmp_path, base_branch="-bad").status is RebaseStatus.FAILURE
+    with patch("subprocess.run") as run:
+        run.return_value = subprocess.CompletedProcess([], 1, stdout="", stderr="boom")
+        result = merge_base_into(tmp_path, base_branch="main")
+    assert result.status is RebaseStatus.FAILURE
+    assert run.call_count == 1  # merge is never attempted after a failed fetch
