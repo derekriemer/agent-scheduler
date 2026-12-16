@@ -409,3 +409,149 @@ def test_merge_base_into_invalid_branch_and_fetch_failure(tmp_path: Path) -> Non
         result = merge_base_into(tmp_path, base_branch="main")
     assert result.status is RebaseStatus.FAILURE
     assert run.call_count == 1  # merge is never attempted after a failed fetch
+
+
+# --- #582 follow-up: sync a send-back worktree with its pushed PR branch -------------
+
+
+def _push_feature(feature_dir: Path) -> str:
+    subprocess.run(
+        ["git", "push", "origin", "HEAD:refs/heads/subsched/issue-101"],
+        cwd=feature_dir, check=True, capture_output=True,
+    )
+    return _head(feature_dir)
+
+
+def _human_clone(tmp_path: Path) -> Path:
+    human = tmp_path / "human"
+    subprocess.run(
+        ["git", "clone", "-b", "subsched/issue-101", str(tmp_path / "origin.git"), str(human)],
+        check=True, capture_output=True,
+    )
+    subprocess.run(["git", "config", "user.name", "H"], cwd=human, check=True)
+    subprocess.run(["git", "config", "user.email", "h@example.com"], cwd=human, check=True)
+    return human
+
+
+def test_sync_pushed_branch_equal_heads_is_up_to_date(
+    git_repo_with_branch: tuple[Path, Path],
+) -> None:
+    from subsched.github.conflict import BranchSyncKind, sync_pushed_branch
+
+    _repo_dir, feature_dir = git_repo_with_branch
+    _commit(feature_dir, "feature.txt", "feature\n", "feature commit")
+    pushed = _push_feature(feature_dir)
+
+    result = sync_pushed_branch(feature_dir, "subsched/issue-101")
+    assert result.kind is BranchSyncKind.UP_TO_DATE
+    assert result.head == pushed
+
+
+def test_sync_pushed_branch_fast_forwards_hand_pushed_commits(
+    git_repo_with_branch: tuple[Path, Path], tmp_path: Path
+) -> None:
+    from subsched.github.conflict import BranchSyncKind, sync_pushed_branch
+
+    _repo_dir, feature_dir = git_repo_with_branch
+    _commit(feature_dir, "feature.txt", "feature\n", "feature commit")
+    _push_feature(feature_dir)
+    human = _human_clone(tmp_path)
+    _commit(human, "human.txt", "fix\n", "human fix")
+    subprocess.run(["git", "push", "origin", "subsched/issue-101"], cwd=human, check=True,
+                   capture_output=True)
+    human_head = _head(human)
+    # Untracked Scheduler-owned .ai/ state does not count as dirty.
+    (feature_dir / ".ai").mkdir()
+    (feature_dir / ".ai" / "state.json").write_text("{}", encoding="utf-8")
+
+    result = sync_pushed_branch(feature_dir, "subsched/issue-101")
+
+    assert result.kind is BranchSyncKind.FAST_FORWARDED
+    assert result.head == human_head
+    assert _head(feature_dir) == human_head
+    assert (feature_dir / "human.txt").is_file()
+
+
+def test_sync_pushed_branch_local_ahead_keeps_local_commits(
+    git_repo_with_branch: tuple[Path, Path],
+) -> None:
+    """A retry after failed verification has unpushed agent commits on top: allowed."""
+    from subsched.github.conflict import BranchSyncKind, sync_pushed_branch
+
+    _repo_dir, feature_dir = git_repo_with_branch
+    _commit(feature_dir, "feature.txt", "feature\n", "feature commit")
+    pushed = _push_feature(feature_dir)
+    _commit(feature_dir, "more.txt", "more\n", "agent commit")
+    local = _head(feature_dir)
+
+    result = sync_pushed_branch(feature_dir, "subsched/issue-101")
+    assert result.kind is BranchSyncKind.LOCAL_AHEAD
+    assert result.head == pushed
+    assert _head(feature_dir) == local
+
+
+@pytest.mark.parametrize("dirt", ["tracked", "untracked"])
+def test_sync_pushed_branch_refuses_dirty_worktree(
+    git_repo_with_branch: tuple[Path, Path], tmp_path: Path, dirt: str
+) -> None:
+    from subsched.github.conflict import BranchSyncKind, sync_pushed_branch
+
+    _repo_dir, feature_dir = git_repo_with_branch
+    _commit(feature_dir, "feature.txt", "feature\n", "feature commit")
+    _push_feature(feature_dir)
+    before = _head(feature_dir)
+    human = _human_clone(tmp_path)
+    _commit(human, "human.txt", "fix\n", "human fix")
+    subprocess.run(["git", "push", "origin", "subsched/issue-101"], cwd=human, check=True,
+                   capture_output=True)
+    if dirt == "tracked":
+        (feature_dir / "feature.txt").write_text("edited\n", encoding="utf-8")
+    else:
+        (feature_dir / "scratch.txt").write_text("wip\n", encoding="utf-8")
+
+    result = sync_pushed_branch(feature_dir, "subsched/issue-101")
+    assert result.kind is BranchSyncKind.FAILURE
+    assert "uncommitted" in result.reason
+    assert _head(feature_dir) == before
+
+
+def test_sync_pushed_branch_diverged_fails_closed(
+    git_repo_with_branch: tuple[Path, Path], tmp_path: Path
+) -> None:
+    from subsched.github.conflict import BranchSyncKind, sync_pushed_branch
+
+    _repo_dir, feature_dir = git_repo_with_branch
+    _commit(feature_dir, "feature.txt", "feature\n", "feature commit")
+    _push_feature(feature_dir)
+    human = _human_clone(tmp_path)
+    _commit(human, "human.txt", "fix\n", "human fix")
+    subprocess.run(["git", "push", "origin", "subsched/issue-101"], cwd=human, check=True,
+                   capture_output=True)
+    _commit(feature_dir, "local.txt", "local\n", "local commit")
+    before = _head(feature_dir)
+
+    result = sync_pushed_branch(feature_dir, "subsched/issue-101")
+    assert result.kind is BranchSyncKind.FAILURE
+    assert "diverged" in result.reason
+    assert _head(feature_dir) == before
+
+
+def test_sync_pushed_branch_missing_remote_branch_fails_closed(
+    git_repo_with_branch: tuple[Path, Path],
+) -> None:
+    from subsched.github.conflict import BranchSyncKind, sync_pushed_branch
+
+    _repo_dir, feature_dir = git_repo_with_branch
+    result = sync_pushed_branch(feature_dir, "subsched/issue-101")
+    assert result.kind is BranchSyncKind.FAILURE
+    assert "could not fetch" in result.reason
+
+
+@pytest.mark.parametrize("branch", ["main", "subsched/issue-1;rm", "feature/x", "-x"])
+def test_sync_pushed_branch_rejects_non_task_branch(tmp_path: Path, branch: str) -> None:
+    from subsched.github.conflict import BranchSyncKind, sync_pushed_branch
+
+    with patch("subprocess.run") as run:
+        result = sync_pushed_branch(tmp_path, branch)
+    assert result.kind is BranchSyncKind.FAILURE
+    assert run.call_count == 0

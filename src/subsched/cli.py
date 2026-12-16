@@ -1300,13 +1300,16 @@ def resolve(
 def send_back(
     ctx: typer.Context,
     issue: Annotated[
-        int, typer.Argument(help="Issue number in READY_FOR_REVIEW to send back", min=1)
+        int,
+        typer.Argument(
+            help="Issue number (READY_FOR_REVIEW or NEEDS_HUMAN, with a PR) to send back", min=1
+        ),
     ],
     note: Annotated[
         str, typer.Option("--note", help="What the agent must change; written for the agent")
     ],
 ) -> None:
-    """Send an open PR's task back to the agent (READY_FOR_REVIEW -> REVISING).
+    """Send an open PR's task back to the agent (READY_FOR_REVIEW/NEEDS_HUMAN -> REVISING).
 
     The PR stays open. The note is written to .ai/reviews/<issue>-h<round>.md in the
     task worktree for the next dispatch; the revised branch is re-verified, pushed, and

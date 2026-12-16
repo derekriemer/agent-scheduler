@@ -539,7 +539,7 @@ def resolve_needs_human(
 def send_back(
     issue_number: int, note: str, repository_path: str | None = None
 ) -> dict[str, Any]:
-    """Send a READY_FOR_REVIEW task back to its agent with a maintainer note (#582)."""
+    """Send a READY_FOR_REVIEW or NEEDS_HUMAN task with a PR back to its agent (#582)."""
     from subsched.send_back import SendBackError, send_back_task
 
     store = _store_for(repository_path)
@@ -976,8 +976,9 @@ def build_server(options: ServerOptions) -> Any:
     @server.tool(
         name="subsched_send_back",
         description=(
-            "Send a READY_FOR_REVIEW task whose PR is still open back to its agent with a "
-            "maintainer note (READY_FOR_REVIEW -> REVISING). The PR stays open; the revised "
+            "Send a READY_FOR_REVIEW (or NEEDS_HUMAN) task whose PR is still open back to its "
+            "agent with a maintainer note (-> REVISING). Before the dispatch, commits pushed "
+            "to the PR branch by hand are fast-forwarded in. The PR stays open; the revised "
             "branch is re-verified, pushed, and returned to READY_FOR_REVIEW without another "
             "automated review round. Does not count toward max_review_cycles."
         ),

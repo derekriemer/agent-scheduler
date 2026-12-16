@@ -103,6 +103,13 @@ def _patch(
     monkeypatch.setattr(
         conflict_mod, "fetch_base", lambda wt, base, **kw: f"refs/remotes/origin/{base}"
     )
+    monkeypatch.setattr(
+        conflict_mod,
+        "sync_pushed_branch",
+        lambda wt, branch, **kw: conflict_mod.BranchSyncResult(
+            kind=conflict_mod.BranchSyncKind.UP_TO_DATE, head=OLD_SHA
+        ),
+    )
     monkeypatch.setattr(push_mod, "push_task_branch", push)
     monkeypatch.setattr(pr_mod, "find_close_keyword_commits", lambda *a, **k: ())
     monkeypatch.setattr(
@@ -318,12 +325,21 @@ def test_conflict_send_back_fetches_base_before_dispatch(
         events.append(f"fetch:{base_branch}")
         return f"refs/remotes/origin/{base_branch}"
 
+    def sync(worktree_dir: Path, branch_name: str, **kw: object) -> Any:
+        events.append(f"sync:{branch_name}")
+        return conflict_mod.BranchSyncResult(
+            kind=conflict_mod.BranchSyncKind.UP_TO_DATE, head=OLD_SHA
+        )
+
     monkeypatch.setattr(conflict_mod, "fetch_base", fetch)
+    monkeypatch.setattr(conflict_mod, "sync_pushed_branch", sync)
     scheduler = _scheduler(tmp_path)
     scheduler.worker = _OrderWorker(events)
     scheduler.tick([_available("claude")])
 
-    assert events == (["fetch:main", "worker"] if fetched else ["worker"])
+    # #582 follow-up: every send-back first syncs the pushed PR branch.
+    synced = ["sync:subsched/issue-101"] if source else []
+    assert events == synced + (["fetch:main", "worker"] if fetched else ["worker"])
     assert scheduler.tasks[0].status is TaskState.READY_FOR_REVIEW
 
 
@@ -349,3 +365,111 @@ def test_conflict_send_back_fails_closed_when_base_fetch_fails(
     assert task.status is TaskState.NEEDS_HUMAN
     assert task.needs_human_reason is not None
     assert "could not fetch" in task.needs_human_reason
+
+
+
+def _sync_result(kind: str, head: str | None = NEW_SHA, reason: str = "") -> Any:
+    return lambda wt, branch, **kw: conflict_mod.BranchSyncResult(
+        kind=conflict_mod.BranchSyncKind(kind), head=head, reason=reason
+    )
+
+
+@pytest.mark.parametrize("source", ["human", "conflict"])
+def test_send_back_sync_failure_fails_closed_without_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    _seed(tmp_path, revision_source=source, send_back_rounds=1)
+    calls = _patch(monkeypatch)
+    monkeypatch.setattr(
+        conflict_mod,
+        "sync_pushed_branch",
+        _sync_result("FAILURE", head=None, reason="subsched/issue-101 ... have diverged"),
+    )
+    events: list[str] = []
+    scheduler = _scheduler(tmp_path)
+    scheduler.worker = _OrderWorker(events)
+    scheduler.tick([_available("claude")])
+
+    task = scheduler.tasks[0]
+    assert events == []
+    assert calls.pushes == []
+    assert task.status is TaskState.NEEDS_HUMAN
+    assert task.needs_human_reason is not None
+    assert "diverged" in task.needs_human_reason
+    assert task.pushed_sha == OLD_SHA
+
+
+@pytest.mark.parametrize("kind", ["FAST_FORWARDED", "UP_TO_DATE", "LOCAL_AHEAD"])
+def test_send_back_sync_records_remote_head_used_as_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """The remote head seen at dispatch time (e.g. after the maintainer's hand-pushed
+    fixes) becomes pushed_sha, so the rebase-mode lease protects exactly that."""
+    synced = "c" * 40
+    _seed(tmp_path, revision_source="human", send_back_rounds=1, pushed_sha=None)
+    calls = _patch(monkeypatch)
+    monkeypatch.setattr(conflict_mod, "sync_pushed_branch", _sync_result(kind, head=synced))
+    scheduler = _scheduler(tmp_path)
+    scheduler.tick([_available("claude")])
+
+    assert calls.pushes == [{"branch": "subsched/issue-101", "expected_remote_sha": synced}]
+    assert scheduler.tasks[0].status is TaskState.READY_FOR_REVIEW
+
+
+def test_send_back_retry_keeps_send_back_prompt_and_syncs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#582 follow-up Q1: a READY task still carrying revision_source (retry after a
+    failed verification of a send-back revision) is dispatched as REVISING again."""
+    _seed(tmp_path, status=TaskState.READY, revision_source="human", send_back_rounds=1)
+    _patch(monkeypatch)
+    seen: list[TaskState | None] = []
+
+    class Worker:
+        def run(self, task: Task, agent: str) -> AgentResult:
+            seen.append(task.dispatch_status)
+            return AgentResult(AgentResultKind.PASS)
+
+    scheduler = _scheduler(tmp_path, pr_review_enabled=True)
+    scheduler.worker = Worker()
+    scheduler.tick([_available("claude")])
+
+    assert seen == [TaskState.REVISING]
+    assert scheduler.tasks[0].status is TaskState.READY_FOR_REVIEW
+    assert scheduler.tasks[0].revision_source is None
+
+
+def test_failed_send_back_verification_keeps_revision_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed(tmp_path, revision_source="conflict", send_back_rounds=1)
+    _patch(monkeypatch)
+    scheduler = _scheduler(tmp_path, verification_commands=("false",))
+    scheduler.tick([_available("claude")])
+
+    task = scheduler.tasks[0]
+    assert task.status is TaskState.READY
+    assert task.revision_source == "conflict"
+
+
+def test_interrupted_send_back_verification_recovering_to_review_clears_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from subsched.contract import bootstrap_task_files
+
+    task = _seed(tmp_path, status=TaskState.VERIFYING, revision_source="human")
+    bootstrap_task_files(Path(str(task.worktree)), task)
+    monkeypatch.setattr(
+        pr_mod,
+        "lookup_existing_pr",
+        lambda *a, **k: pr_mod.ExistingPrCheckResult(
+            kind=pr_mod.ExistingPrCheckKind.CONFIRMED,
+            info=pr_mod.PullRequestInfo(
+                number=42, url="https://example.invalid/pull/42", title="t", body="b"
+            ),
+        ),
+    )
+    scheduler = _scheduler(tmp_path)
+    recovered = scheduler.tasks[0]
+    assert recovered.status is TaskState.READY_FOR_REVIEW
+    assert recovered.revision_source is None

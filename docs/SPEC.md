@@ -591,7 +591,8 @@ READY_FOR_REVIEW  REVISING (review_cycles += 1, execution.max_review_cycles
 
 ### Send-back（#582）
 
-PRをopenのままエージェントへ差し戻す遷移 `READY_FOR_REVIEW → REVISING` を持つ：
+PRをopenのままエージェントへ差し戻す遷移 `READY_FOR_REVIEW → REVISING`（およびPRを持つ
+`NEEDS_HUMAN → REVISING`）を持つ：
 
 ```text
 READY_FOR_REVIEW
@@ -602,15 +603,28 @@ REVISING (send_back_rounds += 1, review_cycles は変更しない)
 VERIFYING → push（branch_update に従う）→ READY_FOR_REVIEW（PR_REVIEW を経由しない）
 ```
 
-- 差し戻しは`READY_FOR_REVIEW`かつPR番号を持ち、worktreeが`.ai/worktrees/issue-<N>`で
-  あるtaskだけに許可する。それ以外はstateを変更せず失敗する。
+- 差し戻しは`READY_FOR_REVIEW`または`NEEDS_HUMAN`かつPR番号を持ち、worktreeが
+  `.ai/worktrees/issue-<N>`であるtaskだけに許可する。それ以外はstateを変更せず失敗する。
+  CLI/MCPのsend-back自体はstate変更とnote書き込みのみで、gitを操作しない。
+- send-backのdispatch直前に、hostで`origin`から`refs/heads/subsched/issue-<N>`をfetchし
+  （argv、git安全env、timeout付き、branch名は`subsched/issue-<正整数>`のみ）、worktreeの
+  HEADと比較する：
+  - 一致: 何もしない。
+  - HEADがremote headの祖先（手動pushされた追加commitのみ）: tracked変更または`.ai/`以外の
+    untracked fileがあれば拒否し、なければ`git merge --ff-only`で進める（resetしない）。
+  - remote headがHEADの祖先（未pushのlocal commit、例: verification失敗後のretry）: そのまま。
+  - それ以外（diverged、履歴書き換え、remote branch欠落、fetch失敗）: dispatchせず
+    `NEEDS_HUMAN`。
+  成功時は`pushed_sha`をremote headに更新する（旧stateで欠落していた場合の補完を含む）。
+  conflict send-backではその後baseをfetchする。
 - noteは必須・非空で、秘密文字列をredactした上でScheduler所有の
   `.ai/reviews/<issue>-h<round>.md`へatomicに書く。worktree、`.ai`、`reviews`、note pathの
   いずれかがsymlinkの場合は書き込まずに失敗する（dirfd + `O_NOFOLLOW`）。
   `.ai/audit/send_backs.jsonl`へ`resolve`と同じ形式でaudit記録を追記する。
 - `REVISING`のdispatchは`build_revision_prompt`の送り戻し版を使い、既存の安全指示をすべて
   保持したまま、maintainerがnoteを付けて差し戻したこと（conflictの場合はbase branchとの
-  conflict）を伝える。
+  conflict）を伝える。`revision_source`は`READY_FOR_REVIEW`へ戻るまで保持し、verification
+  失敗後のretry（`READY`）も送り戻し版promptの`REVISING` dispatchとして実行する。
 - send-backは`max_review_cycles`に数えず、`pr_review_enabled: true`でも再検証・push後は
   自動`PR_REVIEW`を経ずに`READY_FOR_REVIEW`へ戻る。自動レビュー起点の`REVISING`は従来通り。
 - Task永続状態に`pushed_sha`（Schedulerが最後にpushしたcommit、40/64桁の小文字hex）、
@@ -2674,7 +2688,7 @@ open PRを持つ`READY_FOR_REVIEW` taskをエージェントへ差し戻す場�
 subsched send-back 103 --note "エラー時のメッセージを日本語にしてください"
 ```
 
-`READY_FOR_REVIEW`から`REVISING`へのみ遷移し、PRはopenのまま保持する。noteは必須で、
+`READY_FOR_REVIEW`または（PRを持つ）`NEEDS_HUMAN`から`REVISING`へのみ遷移し、PRはopenのまま保持する。noteは必須で、
 `.ai/reviews/103-h<round>.md`へ書かれる（詳細は「Send-back（#582）」節）。
 
 ---
@@ -3692,7 +3706,7 @@ CLIとの並行実行時にも競合やデータ破損を完全に防止する�
 6. `subsched_get_dispatch_run`: `run_id`で非同期起動の状態と安全な失敗理由を取得。
 7. `subsched_init_repo`: リポジトリのスタック検出および `subsched.yaml` / `AGENTS.md` / `CLAUDE.md` のスキャフォールド。
 8. `subsched_resolve_needs_human`（#385）: `NEEDS_HUMAN` 状態のタスクを `READY` に遷移（`dry_run` 対応、解決メモを秘密文字列redactの上auditログ・Taskへ永続化）。
-9. `subsched_send_back`（#582）: open PRを持つ`READY_FOR_REVIEW`タスクを必須noteとともに`REVISING`へ差し戻す（noteは`.ai/reviews/<issue>-h<round>.md`へ書き、auditへ記録。`max_review_cycles`に数えない）。
+9. `subsched_send_back`（#582）: open PRを持つ`READY_FOR_REVIEW`または`NEEDS_HUMAN`タスクを必須noteとともに`REVISING`へ差し戻す（noteは`.ai/reviews/<issue>-h<round>.md`へ書き、auditへ記録。`max_review_cycles`に数えない）。
 10. `subsched_cancel_task`: ワークツリーおよびハンドオフファイルを温存したままタスクを `CANCELLED` に遷移。
 11. `subsched_reset_task`: `CANCELLED` taskだけをworktreeとhandoffを温存したまま`READY`へ復帰。
 12. `subsched_control`: スケジューラーの新規ディスパッチの一時停止 (`pause`) / 再開 (`resume`)。

@@ -275,7 +275,10 @@ ALLOWED_TRANSITIONS: dict[TaskState, frozenset[TaskState]] = {
     TaskState.BLOCKED: frozenset(
         {TaskState.READY, TaskState.WAITING_DEPENDENCY, TaskState.NEEDS_HUMAN, TaskState.CANCELLED}
     ),
-    TaskState.NEEDS_HUMAN: frozenset({TaskState.READY, TaskState.CANCELLED}),
+    # #582: an escalated task that still has an open PR may be sent back to its agent.
+    TaskState.NEEDS_HUMAN: frozenset(
+        {TaskState.READY, TaskState.REVISING, TaskState.CANCELLED}
+    ),
     TaskState.FAILED: frozenset(),
     TaskState.CANCELLED: frozenset({TaskState.READY}),
     TaskState.COMPLETE: frozenset(),

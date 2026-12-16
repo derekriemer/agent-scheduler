@@ -2,7 +2,7 @@
 
 A maintainer (`subsched send-back`) or the reconcile conflict check writes a
 Scheduler-owned note to `.ai/reviews/{N}-h{k}.md` in the task worktree and moves the
-task READY_FOR_REVIEW -> REVISING. The REVISING dispatch reads that note (see
+task READY_FOR_REVIEW (or NEEDS_HUMAN) -> REVISING. The REVISING dispatch reads that note (see
 `build_revision_prompt`). Send-back rounds never count toward max_review_cycles.
 """
 
@@ -21,6 +21,10 @@ from subsched.models import Task, TaskState
 from subsched.storage import JsonStateStore
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+# States a send-back may start from (the task must also have a PR and its worktree).
+SEND_BACK_STATES = frozenset({TaskState.READY_FOR_REVIEW, TaskState.NEEDS_HUMAN})
 
 
 class SendBackError(RuntimeError):
@@ -42,9 +46,10 @@ def send_back_note_relpath(issue_number: int, round_number: int) -> str:
 
 def validate_send_back_target(task: Task, worktrees_dir: Path) -> tuple[Path, int]:
     """Return the task worktree and PR number if it may be sent back; raise otherwise."""
-    if task.status is not TaskState.READY_FOR_REVIEW:
+    if task.status not in SEND_BACK_STATES:
         raise SendBackError(
-            f"issue #{task.issue_number} is not READY_FOR_REVIEW (status: {task.status.value})"
+            f"issue #{task.issue_number} is not READY_FOR_REVIEW or NEEDS_HUMAN "
+            f"(status: {task.status.value})"
         )
     if task.pr is None:
         raise SendBackError(f"issue #{task.issue_number} has no open PR to send back")
@@ -57,7 +62,7 @@ def validate_send_back_target(task: Task, worktrees_dir: Path) -> tuple[Path, in
 
 
 def queue_send_back(task: Task, *, source: str, now: datetime) -> Task:
-    """READY_FOR_REVIEW -> REVISING for the next send-back round (pure)."""
+    """READY_FOR_REVIEW/NEEDS_HUMAN -> REVISING for the next send-back round (pure)."""
     return replace(
         task.transition(TaskState.REVISING, now=now),
         send_back_rounds=task.send_back_rounds + 1,
@@ -169,7 +174,8 @@ def send_back_task(
     *,
     now: datetime | None = None,
 ) -> SendBackResult:
-    """Send a READY_FOR_REVIEW task back to a worker with a maintainer note."""
+    """Send a READY_FOR_REVIEW or NEEDS_HUMAN task with a PR back to a worker with a
+    maintainer note."""
     from subsched.structured_logger import redact_sensitive_text
 
     current = now or datetime.now(UTC)

@@ -213,3 +213,103 @@ def test_conflict_send_back_lets_agent_merge_fresh_base_in_merge_mode(tmp_path: 
     assert subprocess.run(
         ["git", "-C", str(remote), "merge-base", "--is-ancestor", base, head]
     ).returncode == 0
+
+
+def _human_send_back(scheduler: Scheduler, *, legacy: bool = False) -> None:
+    """What `subsched send-back` does to the task (minus the note file)."""
+    from dataclasses import replace
+
+    task = scheduler.tasks[0]
+    sent = replace(
+        task.transition(TaskState.REVISING),
+        send_back_rounds=task.send_back_rounds + 1,
+        revision_source="human",
+        pushed_sha=None if legacy else task.pushed_sha,
+    )
+    scheduler.queue = scheduler.queue.replace(sent)
+
+
+def _hand_push(tmp_path: Path, remote: Path) -> str:
+    human = tmp_path / "human"
+    subprocess.run(
+        ["git", "clone", "-b", "subsched/issue-1", str(remote), str(human)],
+        check=True, capture_output=True,
+    )
+    _identity(human, "Human")
+    (human / "human.txt").write_text("maintainer fix\n", encoding="utf-8")
+    _git(human, "add", "human.txt")
+    _git(human, "commit", "-m", "maintainer fix")
+    _git(human, "push", "origin", "subsched/issue-1")
+    return _git(human, "rev-parse", "HEAD")
+
+
+def _contains(remote: Path, older: str, newer: str) -> bool:
+    return subprocess.run(
+        ["git", "-C", str(remote), "merge-base", "--is-ancestor", older, newer]
+    ).returncode == 0
+
+
+@pytest.mark.parametrize("mode", ["rebase", "merge"])
+def test_send_back_brings_in_hand_pushed_commits(tmp_path: Path, mode: str) -> None:
+    """#582 follow-up A: a maintainer's hand-pushed fix is fast-forwarded into the
+    worktree before the send-back dispatch, and survives the update in both modes."""
+    seed, remote, _clone, scheduler = _setup(tmp_path, mode)
+    with patch("subsched.github.pull_requests.create_or_get_pull_request", return_value=_FAKE_PR):
+        scheduler.tick([_available()])
+        human_head = _hand_push(tmp_path, remote)
+        _advance_main(seed, "base1.txt")
+        _human_send_back(scheduler)
+        scheduler.tick([_available()])
+
+    task = scheduler.tasks[0]
+    assert task.status is TaskState.READY_FOR_REVIEW, task.needs_human_reason
+    head = _git(remote, "rev-parse", "refs/heads/subsched/issue-1")
+    assert task.pushed_sha == head
+    files = set(_git(remote, "ls-tree", "--name-only", head).splitlines())
+    assert {"human.txt", "base1.txt", "work1.txt", "work2.txt"} <= files
+    assert _contains(remote, human_head, head) is (mode == "merge")
+
+
+@pytest.mark.parametrize("mode", ["rebase", "merge"])
+def test_legacy_pr_without_pushed_sha_is_updated_after_send_back(
+    tmp_path: Path, mode: str
+) -> None:
+    """#582 follow-up B: a READY_FOR_REVIEW task from older state (PR, no pushed_sha)
+    gets its pushed_sha backfilled at dispatch, so rebase mode can lease on it."""
+    seed, remote, _clone, scheduler = _setup(tmp_path, mode)
+    with patch("subsched.github.pull_requests.create_or_get_pull_request", return_value=_FAKE_PR):
+        scheduler.tick([_available()])
+        old_head = _git(remote, "rev-parse", "refs/heads/subsched/issue-1")
+        _advance_main(seed, "base1.txt")
+        _human_send_back(scheduler, legacy=True)
+        assert scheduler.tasks[0].pushed_sha is None
+        scheduler.tick([_available()])
+
+    task = scheduler.tasks[0]
+    assert task.status is TaskState.READY_FOR_REVIEW, task.needs_human_reason
+    head = _git(remote, "rev-parse", "refs/heads/subsched/issue-1")
+    assert task.pushed_sha == head
+    assert "base1.txt" in _git(remote, "ls-tree", "--name-only", head).splitlines()
+    # rebase rewrote the pushed history, which only the backfilled lease allows.
+    assert _contains(remote, old_head, head) is (mode == "merge")
+
+
+def test_send_back_with_diverged_branch_fails_closed_without_dispatch(tmp_path: Path) -> None:
+    _seed, remote, _clone, scheduler = _setup(tmp_path, "merge")
+    with patch("subsched.github.pull_requests.create_or_get_pull_request", return_value=_FAKE_PR):
+        scheduler.tick([_available()])
+        human_head = _hand_push(tmp_path, remote)
+        worktree = Path(str(scheduler.tasks[0].worktree))
+        (worktree / "local.txt").write_text("local\n", encoding="utf-8")
+        _git(worktree, "add", "local.txt")
+        _git(worktree, "commit", "-m", "unpushed local commit")
+        _human_send_back(scheduler)
+        rounds = scheduler.worker.rounds  # type: ignore[attr-defined]
+        scheduler.tick([_available()])
+
+    task = scheduler.tasks[0]
+    assert task.status is TaskState.NEEDS_HUMAN
+    assert task.needs_human_reason is not None
+    assert "diverged" in task.needs_human_reason
+    assert scheduler.worker.rounds == rounds  # type: ignore[attr-defined]
+    assert _git(remote, "rev-parse", "refs/heads/subsched/issue-1") == human_head

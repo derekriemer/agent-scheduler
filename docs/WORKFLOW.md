@@ -354,8 +354,10 @@ PRを持つTaskの`COMPLETE`はmerge確認を要する。CI PASSは`ci_result`�
 依存Issueの解放に使わない。旧stateのPR付き`COMPLETE`にmerge確認記録がない場合は
 `READY_FOR_REVIEW`として読み、operatorの`subsched reconcile`で再確認する。
 
-open PRへの追加修正は`subsched send-back <issue> --note <text>`で`READY_FOR_REVIEW`から
-`REVISING`へ差し戻す（PRはopenのまま、`max_review_cycles`に数えない）。push済みbranchの
+open PRへの追加修正は`subsched send-back <issue> --note <text>`で`READY_FOR_REVIEW`
+（またはPRを持つ`NEEDS_HUMAN`）から`REVISING`へ差し戻す（PRはopenのまま、
+`max_review_cycles`に数えない）。dispatch直前にPR branchへ手動pushされたcommitを
+fast-forwardで取り込み、divergedなら`NEEDS_HUMAN`にする。push済みbranchの
 更新は`execution.branch_update`（`rebase`はforce-with-lease、`merge`は通常push）に従い、
 conflictは`NEEDS_HUMAN`にする（SPEC「Send-back」「Push済みbranchの更新」参照）。
 

@@ -474,7 +474,10 @@ class Scheduler:
                     "recovered to READY_FOR_REVIEW"
                 )
                 pr_ready = with_pr.transition(TaskState.PR_READY, reason=reason)
-                ready_for_review = pr_ready.transition(TaskState.READY_FOR_REVIEW, reason=reason)
+                ready_for_review = replace(
+                    pr_ready.transition(TaskState.READY_FOR_REVIEW, reason=reason),
+                    revision_source=None,
+                )
                 return ready_for_review, reason
 
         # Otherwise, verification was interrupted; recover to READY (or
@@ -1007,7 +1010,16 @@ class Scheduler:
         # by the time Worker.run() and _handle_result() see this task, status is always
         # IN_PROGRESS, so dispatch_status is the only way to tell a PR_REVIEW/REVISING
         # dispatch apart from a normal one (see Task.dispatch_status docstring).
-        task = replace(task, dispatch_status=task.status)
+        # #582: a send-back keeps its revision prompt across a retry (RETRY -> READY after
+        # a failed verification) until it reaches READY_FOR_REVIEW again.
+        task = replace(
+            task,
+            dispatch_status=(
+                TaskState.REVISING
+                if task.status is TaskState.READY and task.revision_source is not None
+                else task.status
+            ),
+        )
         # #375: record the issue against this run's dispatch budget. Same-issue
         # re-dispatches (retry, verification retry, review/revision rounds) are
         # idempotent -- only distinct issues consume budget slots.
@@ -1053,42 +1065,42 @@ class Scheduler:
                 self._ensure_worktree_directory(task)
                 self._validate_worktree(task)
 
-            # #582: a conflict send-back asks the agent to merge origin/<base>; make that
-            # ref current first (reconcile itself never fetches), or fail closed.
+            # #582: before a send-back dispatch, bring in commits pushed to the PR branch
+            # by someone else (fast-forward only) and record the remote head as the lease
+            # SHA; a conflict send-back also needs a current origin/<base> to merge. Any
+            # doubt fails closed to NEEDS_HUMAN without dispatching.
             if (
                 task.dispatch_status is TaskState.REVISING
-                and task.revision_source == "conflict"
+                and task.revision_source is not None
                 and task.worktree is not None
-                and self.base_branch is not None
             ):
-                from subsched.github.conflict import RebaseResult, fetch_base
-
-                fetched = fetch_base(Path(task.worktree), self.base_branch)
-                if isinstance(fetched, RebaseResult):
-                    reason = (
-                        "could not fetch the base branch before a conflict send-back "
-                        f"dispatch: {fetched.output}"
+                synced, sync_failure = self._prepare_send_back_worktree(task)
+                if sync_failure is not None:
+                    sync_escalated = task.transition(
+                        TaskState.NEEDS_HUMAN,
+                        current_agent=None,
+                        now=current,
+                        reason=sync_failure,
                     )
-                    fetch_escalated = task.transition(
-                        TaskState.NEEDS_HUMAN, current_agent=None, now=current, reason=reason
-                    )
-                    self.queue = self.queue.replace(fetch_escalated)
+                    self.queue = self.queue.replace(sync_escalated)
                     self._persist()
                     self._log(
                         "task_transition",
                         level="ERROR",
-                        issue_number=fetch_escalated.issue_number,
+                        issue_number=sync_escalated.issue_number,
                         agent=agent,
-                        task_id=fetch_escalated.task_id,
-                        message=reason,
+                        task_id=sync_escalated.task_id,
+                        message=sync_failure,
                         data={
                             "from_state": task.status.value,
-                            "to_state": fetch_escalated.status.value,
-                            "attempt": fetch_escalated.attempt,
+                            "to_state": sync_escalated.status.value,
+                            "attempt": sync_escalated.attempt,
                         },
                     )
                     self._backoff_step = 0
                     return True
+                task = synced
+                self.queue = self.queue.replace(task)
 
             if task.worktree is not None:
                 bootstrap_task_files(Path(task.worktree), task, now=current)
@@ -1498,6 +1510,47 @@ class Scheduler:
             },
         )
         self._persist()
+
+    def _prepare_send_back_worktree(self, task: Task) -> tuple[Task, str | None]:
+        """#582: sync a send-back task's worktree with its pushed PR branch (and, for a
+        conflict send-back, fetch the base). Returns the task with `pushed_sha` set to
+        the remote head, or a NEEDS_HUMAN reason."""
+        from subsched.github.conflict import (
+            BranchSyncKind,
+            RebaseResult,
+            fetch_base,
+            sync_pushed_branch,
+        )
+
+        if task.worktree is None:
+            return task, "send-back task has no worktree"
+        worktree_dir = Path(task.worktree)
+        branch_name = f"subsched/issue-{task.issue_number}"
+        sync = sync_pushed_branch(worktree_dir, branch_name)
+        self._log(
+            "send_back_sync",
+            issue_number=task.issue_number,
+            task_id=task.task_id,
+            data={"result_kind": sync.kind.value, "attempt": task.attempt},
+        )
+        if (
+            sync.kind is BranchSyncKind.FAILURE
+            or sync.head is None
+            or not GIT_SHA_RE.fullmatch(sync.head)
+        ):
+            return task, (
+                "could not sync the task worktree with the pushed PR branch before a "
+                f"send-back dispatch: {sync.reason or 'unknown remote head'}"
+            )
+        task = replace(task, pushed_sha=sync.head)
+        if task.revision_source == "conflict" and self.base_branch is not None:
+            fetched = fetch_base(worktree_dir, self.base_branch)
+            if isinstance(fetched, RebaseResult):
+                return task, (
+                    "could not fetch the base branch before a conflict send-back "
+                    f"dispatch: {fetched.output}"
+                )
+        return task, None
 
     def _finalize_verified_task(
         self, verifying: Task, agent: str, now: datetime, verification_summary: str

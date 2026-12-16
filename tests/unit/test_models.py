@@ -414,3 +414,11 @@ def test_send_back_fields_fail_closed_on_malformed_state(field: str, value: obje
     raw[field] = value
     with pytest.raises(ValueError):
         Task.from_dict(raw)
+
+
+def test_needs_human_can_be_sent_back_to_revising() -> None:
+    task = Task(
+        task_id="github-1", issue_number=1, title="t", labels=(),
+        status=TaskState.NEEDS_HUMAN, pr=7,
+    )
+    assert task.transition(TaskState.REVISING).status is TaskState.REVISING

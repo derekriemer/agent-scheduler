@@ -638,6 +638,7 @@ stateDiagram-v2
     PR_REVIEW --> NEEDS_HUMAN: Review REQUEST_CHANGES (cycles >= max)
     REVISING --> VERIFYING: Revisions complete
     READY_FOR_REVIEW --> REVISING: subsched send-back, or reconcile finds a base conflict
+    NEEDS_HUMAN --> REVISING: subsched send-back (task still has its PR)
     READY_FOR_REVIEW --> COMPLETE: PR merged on GitHub
 ```
 
@@ -662,11 +663,18 @@ merge証拠がない場合は、次回読み込み時にレビュー待ちへ戻
 ### Sending an open PR back (send-back)
 
 `subsched send-back <issue> --note "<what to change>"` (MCP: `subsched_send_back`)
-moves a `READY_FOR_REVIEW` task whose PR is still open to `REVISING`. The PR stays
-open. The sanitized note is written to `.ai/reviews/<issue>-h<round>.md` in the task
+moves a `READY_FOR_REVIEW` or `NEEDS_HUMAN` task whose PR is still open to `REVISING`.
+The PR stays open. The sanitized note is written to `.ai/reviews/<issue>-h<round>.md` in the task
 worktree (symlinked paths are refused) and recorded in `.ai/audit/send_backs.jsonl`.
-The next dispatch tells the agent that the maintainer sent the PR back and points it at
-that note. The revised branch is re-verified, pushed with the `execution.branch_update`
+Right before that dispatch the Scheduler fetches `subsched/issue-<N>` from `origin`
+on the host. Commits pushed to the PR branch by hand are fast-forwarded into the worktree
+(`git merge --ff-only`, never a reset; refused if the worktree has uncommitted changes or
+untracked files outside `.ai/`), and the remote head is recorded as the last pushed SHA.
+Unpushed local commits on top of the remote head (a retry) are kept. A diverged or
+missing remote branch, or a failed fetch, moves the task to `NEEDS_HUMAN` without
+dispatching. The dispatch tells the agent that the maintainer sent the PR back and points
+it at that note; a retry after a failed verification keeps that prompt until the task
+is back in `READY_FOR_REVIEW`. The revised branch is re-verified, pushed with the `execution.branch_update`
 rules below, and returned to `READY_FOR_REVIEW` without an automated `PR_REVIEW` round,
 even when `pr_review_enabled` is true. Send-backs do not count toward
 `max_review_cycles`.
@@ -997,7 +1005,7 @@ See this repository's own [`AGENTS.md`](AGENTS.md) and [`CLAUDE.md`](CLAUDE.md) 
 | `subsched cancel <id>` | Cancel a task and preserve its worktree files |
 | `subsched uncancel <id>` | Restore a `CANCELLED` task to `READY` and preserve its worktree files |
 | `subsched resolve <id> --note <text>` | Resolve a `NEEDS_HUMAN` task to `READY` with sanitized audit logging (`--dry-run`) |
-| `subsched send-back <id> --note <text>` | Send a `READY_FOR_REVIEW` task with an open PR back to its agent (`REVISING`); the note is written to `.ai/reviews/<id>-h<round>.md` and audited, and the revision returns to `READY_FOR_REVIEW` without another automated review |
+| `subsched send-back <id> --note <text>` | Send a `READY_FOR_REVIEW` or `NEEDS_HUMAN` task with an open PR back to its agent (`REVISING`); hand-pushed PR-branch commits are fast-forwarded in before the dispatch; the note is written to `.ai/reviews/<id>-h<round>.md` and audited, and the revision returns to `READY_FOR_REVIEW` without another automated review |
 | `subsched restore-state <file>` | Safely restore scheduler state from a validated backup or quarantine snapshot (`--dry-run`) |
 | `subsched explain <id>` | Explain why an issue is or is not dispatchable, including unverified issues, a paused scheduler or active planning/verification, without modifying state or making paid probes (`--json`) |
 | `subsched mcp` | Run subsched as an MCP server over stdio (`agent-scheduler[mcp]`) |

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 import subprocess
 from dataclasses import dataclass
 from enum import StrEnum
@@ -208,3 +209,124 @@ def handle_rebase_outcome(
         if task.status == TaskState.FAILED:
             return task, msg
         return task.transition(TaskState.FAILED), msg
+
+
+class BranchSyncKind(StrEnum):
+    UP_TO_DATE = "UP_TO_DATE"
+    FAST_FORWARDED = "FAST_FORWARDED"
+    # The worktree already contains the remote head plus unpushed local commits
+    # (e.g. a retry after a failed verification of an earlier send-back dispatch).
+    LOCAL_AHEAD = "LOCAL_AHEAD"
+    FAILURE = "FAILURE"
+
+
+@dataclass(frozen=True, slots=True)
+class BranchSyncResult:
+    kind: BranchSyncKind
+    # The remote branch head (what is actually pushed), when known.
+    head: str | None = None
+    reason: str = ""
+
+
+_TASK_BRANCH_RE = re.compile(r"subsched/issue-[1-9][0-9]*")
+_SHA_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def _git_in(
+    worktree_dir: Path, args: list[str], timeout_seconds: float
+) -> subprocess.CompletedProcess[str] | None:
+    env = git_safe_env()
+    env["LC_ALL"] = "C"
+    try:
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(worktree_dir),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _sync_failure(reason: str, head: str | None = None) -> BranchSyncResult:
+    return BranchSyncResult(kind=BranchSyncKind.FAILURE, head=head, reason=reason)
+
+
+def sync_pushed_branch(
+    worktree_dir: Path, branch_name: str, timeout_seconds: float = 60.0
+) -> BranchSyncResult:
+    """#582: bring commits pushed to the PR branch by someone else (typically the
+    maintainer) into the task worktree before a send-back dispatch.
+
+    Fetches `refs/heads/<branch>` from origin, then compares it with the worktree HEAD:
+    equal -> UP_TO_DATE; HEAD is an ancestor -> `git merge --ff-only` (never a reset),
+    refused when the worktree has tracked changes or untracked files outside the
+    Scheduler-owned `.ai/`; remote is an ancestor of HEAD -> LOCAL_AHEAD (unpushed local
+    commits, nothing to bring in). Anything else (diverged, missing remote branch, any
+    git failure) -> FAILURE, and the worktree is left untouched.
+    """
+    if not _TASK_BRANCH_RE.fullmatch(branch_name):
+        return _sync_failure(f"refusing to sync non-task branch {branch_name!r}")
+    tracking = f"refs/remotes/origin/{branch_name}"
+    fetched = _git_in(
+        worktree_dir,
+        ["fetch", "--no-tags", "origin", "--", f"+refs/heads/{branch_name}:{tracking}"],
+        timeout_seconds,
+    )
+    if fetched is None or fetched.returncode != 0:
+        return _sync_failure(
+            f"could not fetch {branch_name} from origin (missing remote branch or fetch "
+            "failure; output hidden)"
+        )
+    remote = _git_in(worktree_dir, ["rev-parse", "--verify", f"{tracking}^{{commit}}"], 10.0)
+    local = _git_in(worktree_dir, ["rev-parse", "--verify", "HEAD^{commit}"], 10.0)
+    if remote is None or local is None or remote.returncode != 0 or local.returncode != 0:
+        return _sync_failure("could not resolve the remote or local branch head")
+    remote_head = remote.stdout.strip()
+    local_head = local.stdout.strip()
+    if not _SHA_RE.fullmatch(remote_head) or not _SHA_RE.fullmatch(local_head):
+        return _sync_failure("git returned a malformed commit id")
+    if remote_head == local_head:
+        return BranchSyncResult(kind=BranchSyncKind.UP_TO_DATE, head=remote_head)
+
+    def is_ancestor(older: str, newer: str) -> bool | None:
+        res = _git_in(worktree_dir, ["merge-base", "--is-ancestor", older, newer], 30.0)
+        if res is None or res.returncode not in (0, 1):
+            return None
+        return res.returncode == 0
+
+    local_behind = is_ancestor(local_head, remote_head)
+    if local_behind is None:
+        return _sync_failure("could not compare the local and remote branch heads")
+    if not local_behind:
+        local_ahead = is_ancestor(remote_head, local_head)
+        if local_ahead is None:
+            return _sync_failure("could not compare the local and remote branch heads")
+        if local_ahead:
+            return BranchSyncResult(kind=BranchSyncKind.LOCAL_AHEAD, head=remote_head)
+        return _sync_failure(
+            f"{branch_name} on origin ({remote_head}) and the task worktree ({local_head}) "
+            "have diverged (history was rewritten or both sides committed)"
+        )
+
+    status = _git_in(worktree_dir, ["status", "--porcelain=v1", "-z", "-uall"], 30.0)
+    if status is None or status.returncode != 0:
+        return _sync_failure("could not check the task worktree for uncommitted changes")
+    for entry in status.stdout.split("\0"):
+        if not entry:
+            continue
+        parts = entry[3:].split("/")
+        if entry[:2] != "??" or len(parts) < 2 or parts[0] != ".ai":
+            return _sync_failure(
+                f"the task worktree has uncommitted or untracked changes; refusing to "
+                f"fast-forward it to the commits pushed to {branch_name}"
+            )
+    merged = _git_in(worktree_dir, ["merge", "--ff-only", remote_head], timeout_seconds)
+    if merged is None or merged.returncode != 0:
+        return _sync_failure(f"could not fast-forward the task worktree to {remote_head}")
+    return BranchSyncResult(kind=BranchSyncKind.FAST_FORWARDED, head=remote_head)

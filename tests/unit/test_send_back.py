@@ -89,7 +89,8 @@ def test_send_back_rejects_empty_note(tmp_path: Path, note: str) -> None:
 @pytest.mark.parametrize(
     "overrides,match",
     [
-        ({"status": TaskState.NEEDS_HUMAN}, "READY_FOR_REVIEW"),
+        ({"status": TaskState.READY}, "READY_FOR_REVIEW"),
+        ({"status": TaskState.NEEDS_HUMAN, "pr": None}, "no open PR"),
         ({"status": TaskState.PR_REVIEW}, "READY_FOR_REVIEW"),
         ({"pr": None}, "no open PR"),
         ({"worktree": None}, "worktree"),
@@ -216,3 +217,18 @@ def test_mcp_send_back(tmp_path: Path) -> None:
     assert store.load_tasks()[0].revision_source == "human"
     with pytest.raises(McpToolError, match="send-back failed"):
         send_back(10, "again", repository_path=str(tmp_path))
+
+
+def test_send_back_from_needs_human_with_open_pr(tmp_path: Path) -> None:
+    """#582 follow-up: an escalated task that still has its PR can be sent back."""
+    store, worktree = _seed(
+        tmp_path, status=TaskState.NEEDS_HUMAN, needs_human_reason="push failed"
+    )
+    result = send_back_task(store, 10, note="Fixed the remote; please retry", now=NOW)
+
+    assert result.previous_status is TaskState.NEEDS_HUMAN
+    task = store.load_tasks()[0]
+    assert task.status is TaskState.REVISING
+    assert task.revision_source == "human"
+    assert task.needs_human_reason is None
+    assert (worktree / ".ai" / "reviews" / "10-h1.md").is_file()
