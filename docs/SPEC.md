@@ -589,6 +589,57 @@ READY_FOR_REVIEW  REVISING (review_cycles += 1, execution.max_review_cycles
 `PR_REVIEW` ステージでは、レビュアーエージェントはワークツリーを読み取り専用（`.ai/reviews/` のみ書き込み可）で開き、`origin/<base_branch>...HEAD` の差分を検証して `.ai/reviews/<issue>-r<round>.md` にレポートを出力する。
 レビュー結果が `APPROVE` の場合は PR を作成して `READY_FOR_REVIEW` へ遷移する。`REQUEST_CHANGES` の場合は `REVISING` へ遷移し、作業担当エージェントが指摘事項を修正した上で再度 `VERIFYING` の品質ゲートを実行する。`execution.max_review_cycles`（既定値: 3）に達しても承認されない場合は `NEEDS_HUMAN` へフェイルクローズする。
 
+### Send-back（#582）
+
+PRをopenのままエージェントへ差し戻す遷移 `READY_FOR_REVIEW → REVISING` を持つ：
+
+```text
+READY_FOR_REVIEW
+    ↓  subsched send-back <issue> --note <text>（MCP: subsched_send_back）
+    ↓  または subsched reconcile が CONFLICTING を検出（branch_update: merge）
+REVISING (send_back_rounds += 1, review_cycles は変更しない)
+    ↓
+VERIFYING → push（branch_update に従う）→ READY_FOR_REVIEW（PR_REVIEW を経由しない）
+```
+
+- 差し戻しは`READY_FOR_REVIEW`かつPR番号を持ち、worktreeが`.ai/worktrees/issue-<N>`で
+  あるtaskだけに許可する。それ以外はstateを変更せず失敗する。
+- noteは必須・非空で、秘密文字列をredactした上でScheduler所有の
+  `.ai/reviews/<issue>-h<round>.md`へatomicに書く。worktree、`.ai`、`reviews`、note pathの
+  いずれかがsymlinkの場合は書き込まずに失敗する（dirfd + `O_NOFOLLOW`）。
+  `.ai/audit/send_backs.jsonl`へ`resolve`と同じ形式でaudit記録を追記する。
+- `REVISING`のdispatchは`build_revision_prompt`の送り戻し版を使い、既存の安全指示をすべて
+  保持したまま、maintainerがnoteを付けて差し戻したこと（conflictの場合はbase branchとの
+  conflict）を伝える。
+- send-backは`max_review_cycles`に数えず、`pr_review_enabled: true`でも再検証・push後は
+  自動`PR_REVIEW`を経ずに`READY_FOR_REVIEW`へ戻る。自動レビュー起点の`REVISING`は従来通り。
+- Task永続状態に`pushed_sha`（Schedulerが最後にpushしたcommit、40/64桁の小文字hex）、
+  `send_back_rounds`（0以上の整数）、`revision_source`（`human`、`conflict`、またはnull）を
+  追加する。欠落は既定値（null/0/null）として読み、不正値はstate破損としてfail-closedにする。
+
+### Push済みbranchの更新（`execution.branch_update`、#582）
+
+初回pushは従来通りfetch済みbaseへrebaseし、通常pushする。PR番号またはpush記録を持つ
+（push済みの）branchを更新する場合は`execution.branch_update`に従う：
+
+- `rebase`（既定）: fetch済みbaseへrebaseし、verificationを再実行した上で
+  `--force-with-lease=refs/heads/subsched/issue-<N>:<pushed_sha>`でpushする。leaseが拒否された
+  （第三者がpushした）場合は再試行や強制を行わず`NEEDS_HUMAN`へ遷移する。`pushed_sha`を
+  持たない旧stateのtaskはforce pushしない（通常pushが拒否されれば`NEEDS_HUMAN`）。
+  保護branch名（main/master/develop/trunk/release）へのpushは常に拒否する。
+- `merge`: fetch済みbaseを`git merge --no-edit`し、verification再実行後に通常pushする。
+  push済み履歴を書き換えない。
+
+いずれもconflict時は`git rebase --abort`/`git merge --abort`でworktreeを復旧可能な状態に
+戻し、conflictしたfile一覧を理由として`NEEDS_HUMAN`へ遷移する。
+
+container隔離では、エージェントはtask HEADの子孫commitだけをhostへ取り込める
+（`import_isolated_git`の祖先検査）。そのためエージェントによるconflict解消はmergeでのみ
+可能で、rebaseは不可能である。`subsched reconcile`がopen PRの`mergeable: CONFLICTING`を
+検出した場合、`branch_update: merge`ではScheduler作成のnoteで差し戻し（dispatch直前にhostで
+baseをfetchし、失敗時は`NEEDS_HUMAN`）、エージェントが`origin/<base>`をmergeしてconflictを
+解消する。`branch_update: rebase`では`NEEDS_HUMAN`へ遷移する。
+
 
 
 ---
@@ -1569,7 +1620,12 @@ PRを持つタスクはCI監視の設定に関係なく、GitHubでmergeを確�
   `subsched reconcile`（#277）を実行する。これはstate中の追跡PR番号ごとに
   `gh pr view <番号>`でlifecycle状態を個別取得し（直近N件の窓に依存しないため、古いPRも
   照合できる。#377）、`MERGED`なら`COMPLETE`へ、mergeされずに`CLOSED`なら`NEEDS_HUMAN`へ
-  遷移させ、`OPEN`または不明な状態のtaskは`READY_FOR_REVIEW`のまま変更しない。`gh`
+  遷移させ、`OPEN`または不明な状態のtaskは`READY_FOR_REVIEW`のまま変更しない。
+  ただし同じ呼び出しで`mergeable`も取得し（`--json number,state,mergeable`、request上限は
+  変わらない）、`OPEN`かつ`CONFLICTING`のtaskは`branch_update: merge`ならsend-back
+  （`SEND_BACK`、`reconciled_send_back`として報告）、`rebase`なら`NEEDS_HUMAN`とする（#582）。
+  `UNKNOWN`・欠落・不正値（GitHubはmergeabilityを遅延計算する）と`MERGEABLE`は変更しない。
+  noteを安全に書けないtaskは元の状態に戻し`UNCHANGED`として報告する。`gh`
   実行エラー・認証失敗・不正な出力（追跡PRのうち1件でも取得・検証に失敗した場合を含む）の場合はscheduler状態を一切変更せずnon-zeroで
   終了する（fail-closed）。1回の実行で呼び出す`gh pr view`は重複除去した追跡PR番号の昇順で最大
   100件に制限し（rate limit対策）、超過分は不明扱い（`UNCHANGED`）とし、CLIは警告、MCPは`deferred_prs`で報告する。
@@ -2414,6 +2470,9 @@ execution:
   # optional: automated PR review and revision rounds before completing the task
   pr_review_enabled: false
   max_review_cycles: 3
+  # push済みbranchの更新方法: rebase（既定、最後にpushしたSHAへのforce-with-lease）
+  # または merge（履歴を書き換えない）。それ以外の値は設定エラー。
+  branch_update: rebase
 
 
 queue:
@@ -2608,6 +2667,15 @@ subsched uncancel 103
 fail-closedで拒否する。また、明示的な数値指定の`subsched run --issues 103`は、GitHub上で
 openかつeligibleな既存`CANCELLED` taskを同様に`READY`へ戻す。`--issues all-open`やlabel選択は
 暗黙に復帰させない。
+
+open PRを持つ`READY_FOR_REVIEW` taskをエージェントへ差し戻す場合（#582）：
+
+```bash
+subsched send-back 103 --note "エラー時のメッセージを日本語にしてください"
+```
+
+`READY_FOR_REVIEW`から`REVISING`へのみ遷移し、PRはopenのまま保持する。noteは必須で、
+`.ai/reviews/103-h<round>.md`へ書かれる（詳細は「Send-back（#582）」節）。
 
 ---
 
@@ -3615,7 +3683,7 @@ CLIとの並行実行時にも競合やデータ破損を完全に防止する�
 
 ## 6. 公開仕様
 
-### Tools (13個)
+### Tools (14個)
 1. `subsched_get_status`: キュー状態内訳、タスク一覧、プロバイダークールダウン状態の取得。
 2. `subsched_inspect_task`: 指定Issueの詳細情報、パース済みセマンティックハンドオフ、直近コミットの取得。
 3. `subsched_explain`（#384）: 指定Issueが実行可能か、なぜ保留・除外・ブロックされているかを状態変更なしで診断（未登録Issueの未検証状態、eligible/excluded label、未完了依存、schedulerのpause、PLANNING/VERIFYING中の状態、選択providerと鮮度、cooldown reset、run予算、必要なoperator actionを理由コードと根拠付きで提示）。pause・task・capacityは同一snapshotから読み、未登録Issueの実在・label・依存を未検証のまま実行可能としない。CANCELLEDには`subsched uncancel <issue>`、NEEDS_HUMANには`subsched resolve <issue> --note ...`を案内する。
@@ -3624,11 +3692,12 @@ CLIとの並行実行時にも競合やデータ破損を完全に防止する�
 6. `subsched_get_dispatch_run`: `run_id`で非同期起動の状態と安全な失敗理由を取得。
 7. `subsched_init_repo`: リポジトリのスタック検出および `subsched.yaml` / `AGENTS.md` / `CLAUDE.md` のスキャフォールド。
 8. `subsched_resolve_needs_human`（#385）: `NEEDS_HUMAN` 状態のタスクを `READY` に遷移（`dry_run` 対応、解決メモを秘密文字列redactの上auditログ・Taskへ永続化）。
-9. `subsched_cancel_task`: ワークツリーおよびハンドオフファイルを温存したままタスクを `CANCELLED` に遷移。
-10. `subsched_reset_task`: `CANCELLED` taskだけをworktreeとhandoffを温存したまま`READY`へ復帰。
-11. `subsched_control`: スケジューラーの新規ディスパッチの一時停止 (`pause`) / 再開 (`resume`)。
-12. `subsched_get_metrics`: 生産性、信頼性、キャパシティ指標の集計取得。
-13. `subsched_reconcile`（#277）: `READY_FOR_REVIEW` タスクを実際のPR状態と突き合わせ、mergeされたPRを`COMPLETE`へ、mergeされずcloseされたPRを`NEEDS_HUMAN`へ遷移させる（`dry_run` 対応、`gh`エラー時はfail-closed）。ワークツリーのpruneはCLI (`subsched reconcile --prune-worktrees`) 専用で、このツールからは行わない。
+9. `subsched_send_back`（#582）: open PRを持つ`READY_FOR_REVIEW`タスクを必須noteとともに`REVISING`へ差し戻す（noteは`.ai/reviews/<issue>-h<round>.md`へ書き、auditへ記録。`max_review_cycles`に数えない）。
+10. `subsched_cancel_task`: ワークツリーおよびハンドオフファイルを温存したままタスクを `CANCELLED` に遷移。
+11. `subsched_reset_task`: `CANCELLED` taskだけをworktreeとhandoffを温存したまま`READY`へ復帰。
+12. `subsched_control`: スケジューラーの新規ディスパッチの一時停止 (`pause`) / 再開 (`resume`)。
+13. `subsched_get_metrics`: 生産性、信頼性、キャパシティ指標の集計取得。
+14. `subsched_reconcile`（#277）: `READY_FOR_REVIEW` タスクを実際のPR状態と突き合わせ、mergeされたPRを`COMPLETE`へ、mergeされずcloseされたPRを`NEEDS_HUMAN`へ遷移させ、`CONFLICTING`なopen PRは`branch_update`に応じてsend-backまたは`NEEDS_HUMAN`とする（`dry_run` 対応、`gh`エラー時はfail-closed）。ワークツリーのpruneはCLI (`subsched reconcile --prune-worktrees`) 専用で、このツールからは行わない。
 
 ### Resources (4個)
 1. `subsched://queue`: タスク一覧および一時停止状態のリアルタイムJSONスナップショット。

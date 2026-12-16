@@ -82,6 +82,12 @@ execution:
   # Optional: automated PR review and revision rounds before completing the task
   pr_review_enabled: false
   max_review_cycles: 3
+  # How a task branch that was already pushed (has a PR) is updated onto its base:
+  #   rebase (default): rebase, re-verify, push --force-with-lease on the SHA the
+  #                     Scheduler last pushed; someone else's push -> NEEDS_HUMAN.
+  #   merge:            merge the base, re-verify, normal push (never rewrites history);
+  #                     also lets `subsched reconcile` send conflicting PRs back to the agent.
+  branch_update: rebase
 
 queue:
   priority:
