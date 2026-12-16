@@ -16,13 +16,14 @@ import json
 import shutil
 import subprocess
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 
 from subsched.agents.process import redact_sensitive_command_audit
 from subsched.models import Task, TaskState
+from subsched.storage import JsonStateStore
 
 
 def _redact(text: str) -> str:
@@ -48,6 +49,9 @@ class PrLifecycleFetchResult:
     # #377: tracked PRs left unfetched because of the per-run request cap (unknown, so
     # UNCHANGED). Surfaced so an operator can see that a run was not exhaustive.
     deferred: tuple[int, ...] = ()
+    # #582: GitHub's `mergeable` per fetched PR: MERGEABLE, CONFLICTING, or UNKNOWN
+    # (also used for a missing or malformed value -- GitHub computes it lazily).
+    mergeable: Mapping[int, str] = field(default_factory=dict)
 
 
 # #377: upper bound on `gh pr view` calls per reconcile run (rate-limit guard). PRs
@@ -63,14 +67,38 @@ def _failure(error: str) -> PrLifecycleFetchResult:
     return PrLifecycleFetchResult(kind=PrLifecycleFetchKind.FAILURE, states={}, error=error)
 
 
+_MERGEABLE_VALUES = frozenset({"MERGEABLE", "CONFLICTING", "UNKNOWN"})
+
+
+def _normalize_mergeable(raw: object) -> str:
+    if isinstance(raw, str) and raw.upper() in _MERGEABLE_VALUES:
+        return raw.upper()
+    return "UNKNOWN"
+
+
 def _fetch_one_pr_state(
     repo: str,
     number: int,
     env: dict[str, str] | None,
     timeout_seconds: float,
-) -> tuple[PrLifecycleState | None, str]:
-    """Return `(state, "")` for one PR, or `(None, error)` (fail closed)."""
-    argv = ["gh", "pr", "view", str(number), "--repo", repo, "--json", "number,state"]
+) -> tuple[PrLifecycleState | None, str, str]:
+    """Return `(state, mergeable, "")` for one PR, or `(None, "UNKNOWN", error)`
+    (fail closed)."""
+    state, error, data = _fetch_one_pr_payload(repo, number, env, timeout_seconds)
+    if state is None:
+        return None, "UNKNOWN", error
+    return state, _normalize_mergeable(data.get("mergeable")), ""
+
+
+def _fetch_one_pr_payload(
+    repo: str,
+    number: int,
+    env: dict[str, str] | None,
+    timeout_seconds: float,
+) -> tuple[PrLifecycleState | None, str, dict[str, object]]:
+    argv = [
+        "gh", "pr", "view", str(number), "--repo", repo, "--json", "number,state,mergeable"
+    ]
     try:
         res = subprocess.run(
             argv,
@@ -83,30 +111,31 @@ def _fetch_one_pr_state(
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
-        return None, _redact(f"gh pr view invocation failed for PR #{number}: {error}")
+        return None, _redact(f"gh pr view invocation failed for PR #{number}: {error}"), {}
     if res.returncode != 0:
         return None, _redact(
             f"gh pr view exited {res.returncode} for PR #{number}: {res.stderr.strip()}"
-        )
+        ), {}
     try:
         data = json.loads(res.stdout)
     except json.JSONDecodeError:
-        return None, f"unparseable gh pr view output for PR #{number}"
+        return None, f"unparseable gh pr view output for PR #{number}", {}
     if not isinstance(data, dict):
-        return None, f"invalid gh pr view output structure for PR #{number}"
+        return None, f"invalid gh pr view output structure for PR #{number}", {}
     returned_number = data.get("number")
     if type(returned_number) is not int or "state" not in data:
-        return None, f"malformed gh pr view output for PR #{number}"
+        return None, f"malformed gh pr view output for PR #{number}", {}
     if returned_number != number:
         return (
             None,
             f"gh pr view returned PR #{returned_number} which does not match PR #{number}",
+            {},
         )
     raw_state = str(data["state"]).upper()
     try:
-        return PrLifecycleState(raw_state), ""
+        return PrLifecycleState(raw_state), "", data
     except ValueError:
-        return None, f"unrecognized PR state '{raw_state}' for PR #{number}"
+        return None, f"unrecognized PR state '{raw_state}' for PR #{number}", {}
 
 
 def fetch_pr_lifecycle_states(
@@ -137,19 +166,26 @@ def fetch_pr_lifecycle_states(
     ordered = sorted(set(numbers))
     cap = max(max_requests, 0)
     states: dict[int, PrLifecycleState] = {}
+    mergeable: dict[int, str] = {}
     for number in ordered[:cap]:
-        state, error = _fetch_one_pr_state(repo, number, env, timeout_seconds)
+        state, mergeable_value, error = _fetch_one_pr_state(repo, number, env, timeout_seconds)
         if state is None:
             return _failure(error)
         states[number] = state
+        mergeable[number] = mergeable_value
     return PrLifecycleFetchResult(
-        kind=PrLifecycleFetchKind.SUCCESS, states=states, deferred=tuple(ordered[cap:])
+        kind=PrLifecycleFetchKind.SUCCESS,
+        states=states,
+        deferred=tuple(ordered[cap:]),
+        mergeable=mergeable,
     )
 
 
 class ReconcileAction(StrEnum):
     COMPLETE = "COMPLETE"
     NEEDS_HUMAN = "NEEDS_HUMAN"
+    # #582: open PR conflicting with its base, queued back to the agent (REVISING).
+    SEND_BACK = "SEND_BACK"
     UNCHANGED = "UNCHANGED"
 
 
@@ -176,6 +212,10 @@ class ReconcileResult:
         return sum(1 for item in self.items if item.action is ReconcileAction.NEEDS_HUMAN)
 
     @property
+    def reconciled_send_back(self) -> int:
+        return sum(1 for item in self.items if item.action is ReconcileAction.SEND_BACK)
+
+    @property
     def unchanged(self) -> int:
         return sum(1 for item in self.items if item.action is ReconcileAction.UNCHANGED)
 
@@ -185,6 +225,8 @@ def plan_reconciliation(
     pr_states: Mapping[int, PrLifecycleState],
     *,
     now: datetime | None = None,
+    mergeable: Mapping[int, str] | None = None,
+    branch_update: str = "rebase",
 ) -> ReconcileResult:
     """Compute (but do not persist) state transitions for `READY_FOR_REVIEW` tasks
     with an associated PR, based on `pr_states` fetched from GitHub.
@@ -192,7 +234,16 @@ def plan_reconciliation(
     A task whose PR number is absent from `pr_states` (e.g. beyond the
     per-run request cap) is left UNCHANGED -- an unknown PR state is never treated as
     "still open" or "merged" (fail closed).
+
+    #582: an OPEN PR whose `mergeable` is CONFLICTING is sent back to the agent
+    (REVISING, revision_source "conflict") when `branch_update` is "merge"; with
+    "rebase" it escalates to NEEDS_HUMAN, because an isolated agent can only add
+    descendant commits and cannot rebase. Any other or unknown mergeability is UNCHANGED.
+    The send-back note is written by `materialize_conflict_send_backs`, not here.
     """
+    from subsched.send_back import queue_send_back
+
+    flags = mergeable or {}
     current = now or datetime.now(UTC)
     updated: list[Task] = []
     items: list[ReconcilePlanItem] = []
@@ -229,6 +280,32 @@ def plan_reconciliation(
                 )
             )
             updated.append(new_task)
+        elif state is PrLifecycleState.OPEN and flags.get(task.pr) == "CONFLICTING":
+            if branch_update == "merge":
+                reason = (
+                    f"PR #{task.pr} conflicts with its base branch; sent back to the agent "
+                    "to merge the base branch and resolve the conflicts"
+                )
+                new_task = queue_send_back(task, source="conflict", now=current)
+                action = ReconcileAction.SEND_BACK
+            else:
+                reason = (
+                    f"PR #{task.pr} conflicts with its base branch; with "
+                    "execution.branch_update 'rebase' an isolated agent cannot rebase it, "
+                    "so update the branch manually (or use branch_update: merge)"
+                )
+                new_task = task.transition(TaskState.NEEDS_HUMAN, now=current, reason=reason)
+                action = ReconcileAction.NEEDS_HUMAN
+            items.append(
+                ReconcilePlanItem(
+                    issue_number=task.issue_number,
+                    pr=task.pr,
+                    from_status=task.status,
+                    action=action,
+                    reason=reason,
+                )
+            )
+            updated.append(new_task)
         else:
             # OPEN or unknown (absent from the batch query): remain in READY_FOR_REVIEW.
             reason = (
@@ -248,6 +325,90 @@ def plan_reconciliation(
             updated.append(task)
 
     return ReconcileResult(updated_tasks=tuple(updated), items=tuple(items))
+
+
+def _conflict_note_body(issue_number: int, pr: int, round_number: int) -> str:
+    return (
+        f"# Base branch conflict (round {round_number})\n\n"
+        f"GitHub reports that PR #{pr} for issue #{issue_number} conflicts with its base "
+        "branch. The branch must be updated onto the base branch: merge the base branch "
+        "into this branch, resolve every conflict while keeping the issue's intent, rerun "
+        "verification, and commit the merge.\n"
+    )
+
+
+def materialize_conflict_send_backs(
+    store: JsonStateStore,
+    original_tasks: Sequence[Task],
+    result: ReconcileResult,
+) -> ReconcileResult:
+    """Write the Scheduler-owned note for each planned conflict send-back (#582).
+
+    A note that cannot be written safely (unexpected worktree path, symlink, I/O error)
+    reverts that task to its original state and reports it UNCHANGED (fail closed).
+    """
+    from subsched.send_back import (
+        SendBackError,
+        validate_send_back_target,
+        write_send_back_note,
+    )
+
+    originals = {task.issue_number: task for task in original_tasks}
+    failed: dict[int, str] = {}
+    for item in result.items:
+        if item.action is not ReconcileAction.SEND_BACK:
+            continue
+        original = originals[item.issue_number]
+        try:
+            worktree, pr = validate_send_back_target(original, store.worktrees_dir)
+            round_number = original.send_back_rounds + 1
+            write_send_back_note(
+                worktree,
+                original.issue_number,
+                round_number,
+                _conflict_note_body(original.issue_number, pr, round_number),
+            )
+        except SendBackError as error:
+            failed[item.issue_number] = str(error)
+    if not failed:
+        return result
+    tasks = tuple(
+        originals[task.issue_number] if task.issue_number in failed else task
+        for task in result.updated_tasks
+    )
+    items = tuple(
+        replace(
+            item,
+            action=ReconcileAction.UNCHANGED,
+            reason=f"conflict send-back skipped: {failed[item.issue_number]}",
+        )
+        if item.issue_number in failed
+        else item
+        for item in result.items
+    )
+    return ReconcileResult(updated_tasks=tasks, items=items)
+
+
+def record_send_back_audits(
+    store: JsonStateStore, result: ReconcileResult, *, now: datetime | None = None
+) -> None:
+    """Append an audit entry for each applied conflict send-back (#582)."""
+    from subsched.send_back import append_send_back_audit
+
+    current = now or datetime.now(UTC)
+    tasks = {task.issue_number: task for task in result.updated_tasks}
+    for item in result.items:
+        if item.action is not ReconcileAction.SEND_BACK:
+            continue
+        append_send_back_audit(
+            store,
+            issue_number=item.issue_number,
+            pr=item.pr,
+            round_number=tasks[item.issue_number].send_back_rounds,
+            source="conflict",
+            note=item.reason,
+            now=current,
+        )
 
 
 class WorktreePruneKind(StrEnum):

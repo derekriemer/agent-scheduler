@@ -155,3 +155,61 @@ def test_rebase_mode_never_overwrites_someone_elses_push(tmp_path: Path) -> None
     assert task.needs_human_reason is not None
     assert "someone else pushed" in task.needs_human_reason
     assert _git(remote, "rev-parse", "refs/heads/subsched/issue-1") == human_head
+
+
+class _ConflictResolvingWorker:
+    """Second dispatch behaves like an agent following the conflict send-back prompt."""
+
+    def run(self, task, agent):  # type: ignore[no-untyped-def]
+        if task.revision_source != "conflict":
+            wt = Path(task.worktree)
+            (wt / "shared.txt").write_text("task version\n", encoding="utf-8")
+            _git(wt, "add", "shared.txt")
+            _git(wt, "commit", "-m", "task edits shared")
+            return AgentResult(AgentResultKind.PASS)
+        wt = Path(task.worktree)
+        merged = subprocess.run(
+            ["git", "-C", str(wt), "merge", "--no-edit", "origin/main"],
+            capture_output=True, text=True,
+        )
+        assert merged.returncode != 0  # the fresh base really conflicts
+        (wt / "shared.txt").write_text("base version\ntask version\n", encoding="utf-8")
+        _git(wt, "add", "shared.txt")
+        _git(wt, "commit", "--no-edit")
+        return AgentResult(AgentResultKind.PASS)
+
+
+def test_conflict_send_back_lets_agent_merge_fresh_base_in_merge_mode(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    seed, remote, _clone, scheduler = _setup(tmp_path, "merge")
+    scheduler.worker = _ConflictResolvingWorker()
+    with patch("subsched.github.pull_requests.create_or_get_pull_request", return_value=_FAKE_PR):
+        scheduler.tick([_available()])
+        first = scheduler.tasks[0]
+        assert first.status is TaskState.READY_FOR_REVIEW
+        pushed = first.pushed_sha
+
+        (seed / "shared.txt").write_text("base version\n", encoding="utf-8")
+        _git(seed, "add", "shared.txt")
+        _git(seed, "commit", "-m", "base edits shared")
+        _git(seed, "push", "origin", "main")
+
+        # What `subsched reconcile` does for a CONFLICTING PR in merge mode.
+        sent_back = replace(
+            first.transition(TaskState.REVISING), send_back_rounds=1, revision_source="conflict"
+        )
+        scheduler.queue = scheduler.queue.replace(sent_back)
+        scheduler.tick([_available()])
+
+    task = scheduler.tasks[0]
+    assert task.status is TaskState.READY_FOR_REVIEW, task.needs_human_reason
+    head = _git(remote, "rev-parse", "refs/heads/subsched/issue-1")
+    assert task.pushed_sha == head
+    assert subprocess.run(
+        ["git", "-C", str(remote), "merge-base", "--is-ancestor", str(pushed), head]
+    ).returncode == 0
+    base = _git(remote, "rev-parse", "refs/heads/main")
+    assert subprocess.run(
+        ["git", "-C", str(remote), "merge-base", "--is-ancestor", base, head]
+    ).returncode == 0

@@ -398,15 +398,16 @@ def queue_issues(
     return {**details, "queued": added}
 
 
-def _github_repo(repository: Path) -> str:
-    from subsched.config import SchedulerConfig, load_config
-
+def _repository_config(repository: Path) -> SchedulerConfig:
     config_path = repository / "subsched.yaml"
-    cfg: SchedulerConfig
     try:
-        cfg = load_config(config_path) if config_path.is_file() else SchedulerConfig()
+        return load_config(config_path) if config_path.is_file() else SchedulerConfig()
     except ConfigError as error:
         raise McpToolError(f"invalid subsched.yaml: {error}") from error
+
+
+def _github_repo(repository: Path) -> str:
+    cfg = _repository_config(repository)
     if cfg.github.repo is None:
         raise McpToolError("github.repo is not configured in subsched.yaml")
     return cfg.github.repo
@@ -643,16 +644,21 @@ def reconcile_tasks(
 
     A task whose PR was merged advances to COMPLETE; a task whose PR was closed
     without being merged escalates to NEEDS_HUMAN; a task with an open PR is left
-    unchanged. Fails closed (no state mutation) on any `gh` error. Worktrees are
-    never pruned via MCP -- use `subsched reconcile --prune-worktrees` on the CLI.
+    unchanged unless it conflicts with its base (#582: sent back to the agent with
+    execution.branch_update merge, NEEDS_HUMAN with rebase). Fails closed (no state
+    mutation) on any `gh` error. Worktrees are never pruned via MCP -- use
+    `subsched reconcile --prune-worktrees` on the CLI.
     """
     from subsched.github.reconcile import (
         PrLifecycleFetchKind,
         fetch_pr_lifecycle_states,
+        materialize_conflict_send_backs,
         plan_reconciliation,
+        record_send_back_audits,
     )
 
     store = _store_for(repository_path)
+    branch_update = _repository_config(store.state_dir.parent).execution.branch_update
     resolved_repo = repo or _github_repo(store.state_dir.parent)
     try:
         # #398: fetch outside the store lock, then plan against freshly loaded tasks
@@ -667,6 +673,7 @@ def reconcile_tasks(
             return {
                 "reconciled_complete": 0,
                 "reconciled_needs_human": 0,
+                "reconciled_send_back": 0,
                 "unchanged": 0,
                 "dry_run": dry_run,
                 "items": [],
@@ -679,15 +686,21 @@ def reconcile_tasks(
             raise McpToolError(f"failed to fetch PR state from GitHub: {fetch.error}")
 
         with store.lock():
-            result = plan_reconciliation(store.load_tasks(), fetch.states)
+            tasks = store.load_tasks()
+            result = plan_reconciliation(
+                tasks, fetch.states, mergeable=fetch.mergeable, branch_update=branch_update
+            )
             if not dry_run:
+                result = materialize_conflict_send_backs(store, tasks, result)
                 store.save_tasks(result.updated_tasks, paused=store.is_paused())
+                record_send_back_audits(store, result)
     except (SchedulerLockError, StateCorruptionError) as error:
         raise McpToolError(f"reconciliation failed: {error}") from error
 
     return {
         "reconciled_complete": result.reconciled_complete,
         "reconciled_needs_human": result.reconciled_needs_human,
+        "reconciled_send_back": result.reconciled_send_back,
         "unchanged": result.unchanged,
         "dry_run": dry_run,
         "deferred_prs": list(fetch.deferred),
@@ -1034,7 +1047,10 @@ def build_server(options: ServerOptions) -> Any:
         description=(
             "Reconcile READY_FOR_REVIEW tasks against actual PR state on GitHub: a merged PR "
             "advances its task to COMPLETE, an unmerged closed PR escalates to NEEDS_HUMAN, and "
-            "an open PR leaves the task unchanged. Fails closed on any `gh` error. Set "
+            "an open PR leaves the task unchanged unless GitHub reports it CONFLICTING with "
+            "its base (then it is sent back to the agent when execution.branch_update is "
+            "'merge', or escalated to NEEDS_HUMAN when 'rebase'). Fails closed on any `gh` "
+            "error. Set "
             "dry_run=True to preview without mutating scheduler state."
         ),
     )

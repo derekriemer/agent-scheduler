@@ -1053,6 +1053,43 @@ class Scheduler:
                 self._ensure_worktree_directory(task)
                 self._validate_worktree(task)
 
+            # #582: a conflict send-back asks the agent to merge origin/<base>; make that
+            # ref current first (reconcile itself never fetches), or fail closed.
+            if (
+                task.dispatch_status is TaskState.REVISING
+                and task.revision_source == "conflict"
+                and task.worktree is not None
+                and self.base_branch is not None
+            ):
+                from subsched.github.conflict import RebaseResult, fetch_base
+
+                fetched = fetch_base(Path(task.worktree), self.base_branch)
+                if isinstance(fetched, RebaseResult):
+                    reason = (
+                        "could not fetch the base branch before a conflict send-back "
+                        f"dispatch: {fetched.output}"
+                    )
+                    fetch_escalated = task.transition(
+                        TaskState.NEEDS_HUMAN, current_agent=None, now=current, reason=reason
+                    )
+                    self.queue = self.queue.replace(fetch_escalated)
+                    self._persist()
+                    self._log(
+                        "task_transition",
+                        level="ERROR",
+                        issue_number=fetch_escalated.issue_number,
+                        agent=agent,
+                        task_id=fetch_escalated.task_id,
+                        message=reason,
+                        data={
+                            "from_state": task.status.value,
+                            "to_state": fetch_escalated.status.value,
+                            "attempt": fetch_escalated.attempt,
+                        },
+                    )
+                    self._backoff_step = 0
+                    return True
+
             if task.worktree is not None:
                 bootstrap_task_files(Path(task.worktree), task, now=current)
 

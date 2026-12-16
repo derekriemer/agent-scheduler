@@ -26,8 +26,8 @@ class RebaseResult:
     output: str = ""
 
 
-def _fetch_base(
-    worktree_dir: Path, base_branch: str, timeout_seconds: float
+def fetch_base(
+    worktree_dir: Path, base_branch: str, timeout_seconds: float = 60.0
 ) -> str | RebaseResult:
     """Validate and fetch `base_branch`; return its remote-tracking ref or a FAILURE."""
     try:
@@ -145,7 +145,7 @@ def rebase_onto_base(
     timeout_seconds: float = 60.0,
 ) -> RebaseResult:
     """Fetch and rebase onto the latest remote base, aborting cleanly on conflict."""
-    remote_base_ref = _fetch_base(worktree_dir, base_branch, timeout_seconds)
+    remote_base_ref = fetch_base(worktree_dir, base_branch, timeout_seconds)
     if isinstance(remote_base_ref, RebaseResult):
         return remote_base_ref
     return _run_update(
@@ -164,7 +164,7 @@ def merge_base_into(
 ) -> RebaseResult:
     """#582: fetch the remote base and merge it into the task branch without rewriting
     already-pushed history, aborting cleanly (`git merge --abort`) on conflict."""
-    remote_base_ref = _fetch_base(worktree_dir, base_branch, timeout_seconds)
+    remote_base_ref = fetch_base(worktree_dir, base_branch, timeout_seconds)
     if isinstance(remote_base_ref, RebaseResult):
         return remote_base_ref
     return _run_update(

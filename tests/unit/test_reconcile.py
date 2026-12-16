@@ -575,3 +575,133 @@ def test_prune_worktree_if_clean_fails_when_removal_raises(
 
     assert result.kind is WorktreePruneKind.FAILED
     assert "could not remove worktree" in result.reason
+
+
+# --- #582: mergeability / conflict send-back ----------------------------------------
+
+
+def test_fetch_requests_mergeable_and_normalizes_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    payloads = {
+        1: '{"number": 1, "state": "OPEN", "mergeable": "CONFLICTING"}',
+        2: '{"number": 2, "state": "OPEN", "mergeable": "MERGEABLE"}',
+        3: '{"number": 3, "state": "OPEN", "mergeable": "UNKNOWN"}',
+        4: '{"number": 4, "state": "OPEN"}',
+        5: '{"number": 5, "state": "OPEN", "mergeable": ["CONFLICTING"]}',
+        6: '{"number": 6, "state": "OPEN", "mergeable": "conflicting"}',
+    }
+    seen: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout=payloads[int(argv[3])], stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    result = fetch_pr_lifecycle_states("owner/repo", list(payloads))
+
+    assert result.kind is PrLifecycleFetchKind.SUCCESS
+    assert all(argv[-1] == "number,state,mergeable" for argv in seen)
+    assert result.mergeable == {
+        1: "CONFLICTING",
+        2: "MERGEABLE",
+        3: "UNKNOWN",
+        4: "UNKNOWN",
+        5: "UNKNOWN",
+        6: "CONFLICTING",
+    }
+
+
+def test_plan_reconciliation_conflicting_open_pr_is_sent_back_in_merge_mode() -> None:
+    task = make_task(8, pr=80)
+    result = plan_reconciliation(
+        [task],
+        {80: PrLifecycleState.OPEN},
+        mergeable={80: "CONFLICTING"},
+        branch_update="merge",
+    )
+
+    updated = result.updated_tasks[0]
+    assert updated.status is TaskState.REVISING
+    assert updated.revision_source == "conflict"
+    assert updated.send_back_rounds == 1
+    assert updated.review_cycles == 0
+    assert result.items[0].action is ReconcileAction.SEND_BACK
+    assert "conflicts with its base branch" in result.items[0].reason
+    assert result.reconciled_send_back == 1
+
+
+def test_plan_reconciliation_conflicting_open_pr_needs_human_in_rebase_mode() -> None:
+    task = make_task(8, pr=80)
+    result = plan_reconciliation(
+        [task], {80: PrLifecycleState.OPEN}, mergeable={80: "CONFLICTING"}
+    )
+
+    updated = result.updated_tasks[0]
+    assert updated.status is TaskState.NEEDS_HUMAN
+    assert updated.needs_human_reason is not None
+    assert "branch_update" in updated.needs_human_reason
+    assert result.items[0].action is ReconcileAction.NEEDS_HUMAN
+
+
+@pytest.mark.parametrize("mergeable", ["MERGEABLE", "UNKNOWN", None])
+def test_plan_reconciliation_non_conflicting_open_pr_is_unchanged(
+    mergeable: str | None,
+) -> None:
+    task = make_task(9, pr=90)
+    flags = {} if mergeable is None else {90: mergeable}
+    result = plan_reconciliation(
+        [task], {90: PrLifecycleState.OPEN}, mergeable=flags, branch_update="merge"
+    )
+    assert result.updated_tasks == (task,)
+    assert result.items[0].action is ReconcileAction.UNCHANGED
+
+
+def test_materialize_conflict_send_backs_writes_note_and_audit(tmp_path: Path) -> None:
+    import json
+
+    from subsched.github.reconcile import (
+        materialize_conflict_send_backs,
+        record_send_back_audits,
+    )
+    from subsched.storage import JsonStateStore
+
+    store = JsonStateStore(tmp_path)
+    worktree = store.worktrees_dir / "issue-8"
+    worktree.mkdir(parents=True)
+    task = make_task(8, pr=80, worktree=str(worktree))
+    now = datetime(2026, 12, 16, tzinfo=UTC)
+    planned = plan_reconciliation(
+        [task], {80: PrLifecycleState.OPEN}, mergeable={80: "CONFLICTING"},
+        branch_update="merge", now=now,
+    )
+    result = materialize_conflict_send_backs(store, [task], planned)
+
+    assert result.updated_tasks[0].status is TaskState.REVISING
+    note = (worktree / ".ai" / "reviews" / "8-h1.md").read_text(encoding="utf-8")
+    assert "conflicts with its base branch" in note
+    record_send_back_audits(store, result, now=now)
+    entry = json.loads(
+        (tmp_path / ".ai" / "audit" / "send_backs.jsonl").read_text(encoding="utf-8")
+    )
+    assert entry["source"] == "conflict"
+    assert entry["pr"] == 80
+    assert entry["round"] == 1
+
+
+def test_materialize_conflict_send_backs_reverts_when_note_cannot_be_written(
+    tmp_path: Path,
+) -> None:
+    from subsched.github.reconcile import materialize_conflict_send_backs
+    from subsched.storage import JsonStateStore
+
+    store = JsonStateStore(tmp_path)
+    task = make_task(8, pr=80, worktree=str(tmp_path / "elsewhere" / "issue-8"))
+    planned = plan_reconciliation(
+        [task], {80: PrLifecycleState.OPEN}, mergeable={80: "CONFLICTING"},
+        branch_update="merge",
+    )
+    result = materialize_conflict_send_backs(store, [task], planned)
+
+    assert result.updated_tasks == (task,)
+    assert result.items[0].action is ReconcileAction.UNCHANGED
+    assert "send-back skipped" in result.items[0].reason
+    assert result.reconciled_send_back == 0

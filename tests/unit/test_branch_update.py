@@ -100,6 +100,9 @@ def _patch(
 
     monkeypatch.setattr(conflict_mod, "rebase_onto_base", rebase)
     monkeypatch.setattr(conflict_mod, "merge_base_into", merge)
+    monkeypatch.setattr(
+        conflict_mod, "fetch_base", lambda wt, base, **kw: f"refs/remotes/origin/{base}"
+    )
     monkeypatch.setattr(push_mod, "push_task_branch", push)
     monkeypatch.setattr(pr_mod, "find_close_keyword_commits", lambda *a, **k: ())
     monkeypatch.setattr(
@@ -291,3 +294,58 @@ def test_automated_revision_still_goes_through_pr_review(
     scheduler = _scheduler(tmp_path, pr_review_enabled=True)
     scheduler.tick([_available("claude")])
     assert scheduler.tasks[0].status is TaskState.PR_REVIEW
+
+
+class _OrderWorker:
+    def __init__(self, events: list[str]) -> None:
+        self.events = events
+
+    def run(self, task: Task, agent: str) -> AgentResult:
+        self.events.append("worker")
+        return AgentResult(AgentResultKind.PASS)
+
+
+@pytest.mark.parametrize("source,fetched", [("conflict", True), ("human", False), (None, False)])
+def test_conflict_send_back_fetches_base_before_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str | None, fetched: bool
+) -> None:
+    """#582: the agent merges origin/<base>, so it must be fresh before the dispatch."""
+    _seed(tmp_path, revision_source=source, send_back_rounds=1 if source else 0)
+    _patch(monkeypatch)
+    events: list[str] = []
+
+    def fetch(worktree_dir: Path, base_branch: str, **kw: object) -> str:
+        events.append(f"fetch:{base_branch}")
+        return f"refs/remotes/origin/{base_branch}"
+
+    monkeypatch.setattr(conflict_mod, "fetch_base", fetch)
+    scheduler = _scheduler(tmp_path)
+    scheduler.worker = _OrderWorker(events)
+    scheduler.tick([_available("claude")])
+
+    assert events == (["fetch:main", "worker"] if fetched else ["worker"])
+    assert scheduler.tasks[0].status is TaskState.READY_FOR_REVIEW
+
+
+def test_conflict_send_back_fails_closed_when_base_fetch_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed(tmp_path, revision_source="conflict", send_back_rounds=1)
+    _patch(monkeypatch)
+    events: list[str] = []
+    monkeypatch.setattr(
+        conflict_mod,
+        "fetch_base",
+        lambda *a, **k: conflict_mod.RebaseResult(
+            status=conflict_mod.RebaseStatus.FAILURE, output="fetch failed; output hidden"
+        ),
+    )
+    scheduler = _scheduler(tmp_path)
+    scheduler.worker = _OrderWorker(events)
+    scheduler.tick([_available("claude")])
+
+    task = scheduler.tasks[0]
+    assert events == []
+    assert task.status is TaskState.NEEDS_HUMAN
+    assert task.needs_human_reason is not None
+    assert "could not fetch" in task.needs_human_reason

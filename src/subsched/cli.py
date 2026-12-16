@@ -42,8 +42,10 @@ from subsched.github.reconcile import (
     ReconcileAction,
     WorktreePruneKind,
     fetch_pr_lifecycle_states,
+    materialize_conflict_send_backs,
     plan_reconciliation,
     prune_worktree_if_clean,
+    record_send_back_audits,
 )
 from subsched.init import InitError, build_scaffold_plan, write_scaffold_plan
 from subsched.maintenance import MaintenanceError, apply_archive_plan, build_maintenance_report
@@ -1025,7 +1027,9 @@ def reconcile(
 
     A task whose PR was merged advances to COMPLETE; a task whose PR was closed
     without being merged escalates to NEEDS_HUMAN; a task with an open PR is left
-    unchanged. Fails closed (no state mutation, non-zero exit) on any `gh` error.
+    unchanged, unless GitHub reports it CONFLICTING with its base: then it is sent back
+    to the agent (execution.branch_update: merge) or escalated to NEEDS_HUMAN (rebase).
+    Fails closed (no state mutation, non-zero exit) on any `gh` error.
     """
     context: Context = ctx.obj
     try:
@@ -1071,7 +1075,14 @@ def reconcile(
 
         with context.store.lock():
             tasks = context.store.load_tasks()
-            result = plan_reconciliation(tasks, fetch.states)
+            result = plan_reconciliation(
+                tasks,
+                fetch.states,
+                mergeable=fetch.mergeable,
+                branch_update=cfg.execution.branch_update,
+            )
+            if not dry_run:
+                result = materialize_conflict_send_backs(context.store, tasks, result)
             for item in result.items:
                 typer.echo(
                     f"#{item.issue_number} PR #{item.pr}: "
@@ -1080,6 +1091,7 @@ def reconcile(
             typer.echo(
                 f"\nreconciled_complete={result.reconciled_complete} "
                 f"reconciled_needs_human={result.reconciled_needs_human} "
+                f"reconciled_send_back={result.reconciled_send_back} "
                 f"unchanged={result.unchanged}"
             )
 
@@ -1088,6 +1100,7 @@ def reconcile(
                 return
 
             context.store.save_tasks(result.updated_tasks, paused=context.store.is_paused())
+            record_send_back_audits(context.store, result)
     except (SchedulerLockError, StateCorruptionError) as error:
         typer.echo(f"State error: {error}", err=True)
         raise typer.Exit(1) from error
