@@ -262,3 +262,32 @@ def test_malformed_head_output_is_never_recorded_as_pushed_sha(
     task = scheduler.tasks[0]
     assert task.status is TaskState.READY_FOR_REVIEW
     assert task.pushed_sha is None
+
+
+@pytest.mark.parametrize("source", ["human", "conflict"])
+def test_send_back_revision_skips_automated_review_and_cycle_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """#582: a send-back revision returns straight to READY_FOR_REVIEW even when
+    pr_review_enabled, and never consumes max_review_cycles."""
+    _seed(tmp_path, review_cycles=1, send_back_rounds=1, revision_source=source)
+    _patch(monkeypatch)
+    scheduler = _scheduler(tmp_path, pr_review_enabled=True, max_review_cycles=1)
+    scheduler.tick([_available("claude")])
+
+    task = scheduler.tasks[0]
+    assert task.status is TaskState.READY_FOR_REVIEW
+    assert task.dispatch_status is TaskState.REVISING
+    assert task.review_cycles == 1
+    assert task.send_back_rounds == 1
+    assert task.revision_source is None
+
+
+def test_automated_revision_still_goes_through_pr_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed(tmp_path, review_cycles=1)
+    _patch(monkeypatch)
+    scheduler = _scheduler(tmp_path, pr_review_enabled=True)
+    scheduler.tick([_available("claude")])
+    assert scheduler.tasks[0].status is TaskState.PR_REVIEW

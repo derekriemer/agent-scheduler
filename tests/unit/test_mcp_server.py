@@ -882,6 +882,7 @@ def test_build_server_registers_all_tools_resources_and_prompts(tmp_path: Path) 
         "subsched_resolve_needs_human",
         "subsched_cancel_task",
         "subsched_reset_task",
+        "subsched_send_back",
         "subsched_control",
         "subsched_get_metrics",
         "subsched_reconcile",

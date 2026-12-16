@@ -421,3 +421,21 @@ def test_build_pr_comment_body() -> None:
     assert "**Verdict:** APPROVE" in body
     assert "All good" in body
     assert "No defects" in body
+
+
+def test_untracked_send_back_notes_are_not_flagged(tmp_path: Path) -> None:
+    """#582: Scheduler-written send-back notes (.ai/reviews/{N}-h{k}.md) persist in the
+    worktree; a later automated review round must tolerate them while untracked."""
+    _init_repo(tmp_path)
+    _write_report(tmp_path, issue_number=1, round_number=1)
+    (tmp_path / ".ai" / "reviews" / "1-h1.md").write_text("note\n", encoding="utf-8")
+    (tmp_path / ".ai" / "reviews" / "1-h2.md").write_text("note\n", encoding="utf-8")
+
+    assert worktree_touched_unexpected_paths(tmp_path, issue_number=1, round_number=1) is False
+
+
+def test_other_issue_send_back_notes_are_flagged(tmp_path: Path) -> None:
+    _init_repo(tmp_path)
+    _write_report(tmp_path, issue_number=1, round_number=1)
+    (tmp_path / ".ai" / "reviews" / "2-h1.md").write_text("note\n", encoding="utf-8")
+    assert worktree_touched_unexpected_paths(tmp_path, issue_number=1, round_number=1) is True

@@ -535,6 +535,25 @@ def resolve_needs_human(
     }
 
 
+def send_back(
+    issue_number: int, note: str, repository_path: str | None = None
+) -> dict[str, Any]:
+    """Send a READY_FOR_REVIEW task back to its agent with a maintainer note (#582)."""
+    from subsched.send_back import SendBackError, send_back_task
+
+    store = _store_for(repository_path)
+    try:
+        res = send_back_task(store, issue_number, note=note)
+    except (SendBackError, SchedulerLockError, StateCorruptionError, ValueError) as error:
+        raise McpToolError(f"send-back failed: {error}") from error
+    return {
+        "issue_number": res.issue_number,
+        "status": res.new_status.value,
+        "round": res.round_number,
+        "note_file": res.note_file,
+    }
+
+
 def cancel_task(issue_number: int, repository_path: str | None = None) -> dict[str, Any]:
     """Cancel one task while preserving its worktree and handoff files."""
     store = _store_for(repository_path)
@@ -940,6 +959,27 @@ def build_server(options: ServerOptions) -> Any:
         return resolve_needs_human(
             issue_number, resolution_notes, _default(repository_path), dry_run=dry_run
         )
+
+    @server.tool(
+        name="subsched_send_back",
+        description=(
+            "Send a READY_FOR_REVIEW task whose PR is still open back to its agent with a "
+            "maintainer note (READY_FOR_REVIEW -> REVISING). The PR stays open; the revised "
+            "branch is re-verified, pushed, and returned to READY_FOR_REVIEW without another "
+            "automated review round. Does not count toward max_review_cycles."
+        ),
+    )
+    def _send_back(
+        issue_number: int = Field(description="GitHub issue number of the task to send back."),
+        note: str = Field(
+            description=(
+                "Required, non-empty note telling the agent what to change. Written to "
+                ".ai/reviews/<issue>-h<round>.md in the task worktree."
+            )
+        ),
+        repository_path: str | None = Field(default=None, description=REPOSITORY_PATH_DESCRIPTION),
+    ) -> dict[str, Any]:
+        return send_back(issue_number, note, _default(repository_path))
 
     @server.tool(
         name="subsched_cancel_task",

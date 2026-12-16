@@ -1283,6 +1283,41 @@ def resolve(
     typer.echo(f"Resolution note: {res.resolution_note}")
 
 
+@app.command("send-back")
+def send_back(
+    ctx: typer.Context,
+    issue: Annotated[
+        int, typer.Argument(help="Issue number in READY_FOR_REVIEW to send back", min=1)
+    ],
+    note: Annotated[
+        str, typer.Option("--note", help="What the agent must change; written for the agent")
+    ],
+) -> None:
+    """Send an open PR's task back to the agent (READY_FOR_REVIEW -> REVISING).
+
+    The PR stays open. The note is written to .ai/reviews/<issue>-h<round>.md in the
+    task worktree for the next dispatch; the revised branch is re-verified, pushed, and
+    returned to READY_FOR_REVIEW without another automated review round.
+    """
+    from subsched.send_back import SendBackError, send_back_task
+
+    context: Context = ctx.obj
+    try:
+        res = send_back_task(context.store, issue, note=note)
+    except SendBackError as error:
+        typer.echo(f"Send-back error: {error}", err=True)
+        raise typer.Exit(1) from error
+    except (SchedulerLockError, StateCorruptionError) as error:
+        typer.echo(f"State error: {error}", err=True)
+        raise typer.Exit(1) from error
+
+    typer.echo(
+        f"Sent back issue #{res.issue_number} "
+        f"({res.previous_status.value} -> {res.new_status.value}); "
+        f"note written to {res.note_file}"
+    )
+
+
 @app.command("restore-state")
 def restore_state(
     ctx: typer.Context,
