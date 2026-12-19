@@ -62,11 +62,16 @@ def validate_send_back_target(task: Task, worktrees_dir: Path) -> tuple[Path, in
 
 
 def queue_send_back(task: Task, *, source: str, now: datetime) -> Task:
-    """READY_FOR_REVIEW/NEEDS_HUMAN -> REVISING for the next send-back round (pure)."""
+    """READY_FOR_REVIEW/NEEDS_HUMAN -> REVISING for the next send-back round (pure).
+
+    Clears `run_started_at` so execution.max_task_runtime measures this round from its own
+    dispatch, not from the task's first dispatch (possibly days ago, while it sat in review).
+    """
     return replace(
         task.transition(TaskState.REVISING, now=now),
         send_back_rounds=task.send_back_rounds + 1,
         revision_source=source,
+        run_started_at=None,
     )
 
 
