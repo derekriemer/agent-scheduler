@@ -232,3 +232,15 @@ def test_send_back_from_needs_human_with_open_pr(tmp_path: Path) -> None:
     assert task.revision_source == "human"
     assert task.needs_human_reason is None
     assert (worktree / ".ai" / "reviews" / "10-h1.md").is_file()
+
+
+def test_send_back_starts_a_fresh_runtime_budget(tmp_path: Path) -> None:
+    """A send-back round is new work: execution.max_task_runtime must not keep counting from
+    the task's first dispatch days ago (which would re-expire it the moment it is READY,
+    RETRY or WAITING_CAPACITY again)."""
+    first_dispatch = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    store, _ = _seed(tmp_path, run_started_at=first_dispatch)
+
+    send_back_task(store, 10, note="Please rename foo.", now=NOW)
+
+    assert store.load_tasks()[0].run_started_at is None
